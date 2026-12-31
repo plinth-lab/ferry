@@ -1,0 +1,4 @@
+<resources>
+    <string name="app_name">Ferry</string>
+    <string name="tile_label">Ferry 代理</string>
+</resources>

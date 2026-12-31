@@ -1,0 +1,16 @@
+dist/
+/ferry
+apps/desktop/build/bin/
+apps/desktop/frontend/node_modules/
+apps/desktop/frontend/dist/
+apps/android/.gradle/
+apps/android/.kotlin/
+apps/android/build/
+apps/android/app/build/
+apps/android/local.properties
+apps/android/app/libs/*.aar
+apps/android/app/libs/*-sources.jar
+web/dist/
+.tmp_shots/
+*.log
+.DS_Store

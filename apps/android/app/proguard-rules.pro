@@ -1,0 +1,4 @@
+-keep class ferrycore.** { *; }
+-keep class go.** { *; }
+-dontwarn okhttp3.**
+-dontwarn okio.**

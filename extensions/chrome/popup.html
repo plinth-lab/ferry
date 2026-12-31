@@ -1,0 +1,127 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Ferry</title>
+<link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <!-- View 1: ZeroOmega-style Minimalist Menu -->
+  <div id="menuView" class="menu">
+    <div id="offlineBanner" class="banner banner-err hidden">
+      <span>Ferry 未连接</span>
+      <button id="retryBtn" class="mini-link">重试</button>
+    </div>
+
+    <button class="item" data-mode="direct">
+      <span class="ico ico-gray">⇄</span>
+      <span class="lbl">直接连接</span>
+      <span class="sub">直连</span>
+    </button>
+
+    <button class="item" data-mode="system">
+      <span class="ico ico-sys">⏻</span>
+      <span class="lbl">系统代理</span>
+      <span id="sysSub" class="sub">系统</span>
+    </button>
+
+    <button id="failedRow" class="item item-warn hidden">
+      <span class="ico ico-warn">⚠</span>
+      <span id="failedLabel" class="lbl">0 个资源未加载</span>
+      <span class="sub">›</span>
+    </button>
+
+    <button id="bpRow" class="item item-danger hidden">
+      <span class="ico ico-danger">●</span>
+      <span id="bpLabel" class="lbl">0 个断点待放行</span>
+      <span class="sub">›</span>
+    </button>
+
+    <div class="sep"></div>
+
+    <button class="item" data-mode="mitm">
+      <span class="dot dot-orange"></span>
+      <span class="lbl">MITM 抓包</span>
+      <span id="mitmSub" class="sub">:18888</span>
+    </button>
+
+    <button class="item" data-mode="force_proxy">
+      <span class="dot dot-blue"></span>
+      <span class="lbl">全部走代理</span>
+      <span id="forceSub" class="sub">:17891</span>
+    </button>
+
+    <button class="item" data-mode="auto">
+      <span class="ico ico-auto">⇄</span>
+      <span class="lbl">自动分流</span>
+      <span id="autoSub" class="sub">:17890</span>
+    </button>
+
+    <div class="sep"></div>
+
+    <!-- Current site compact row + collapsible quick actions -->
+    <div id="siteSection" class="hidden">
+      <button id="siteToggleRow" class="item">
+        <span id="siteDot" class="dot dot-gray"></span>
+        <span id="siteHost" class="lbl mono">--</span>
+        <span id="siteState" class="sub">-- ▾</span>
+      </button>
+
+      <div id="siteDrawer" class="drawer hidden">
+        <div id="siteRuleNote" class="drawer-note">--</div>
+        <div class="drawer-btns">
+          <button id="actProxy" class="chip chip-blue">走代理</button>
+          <button id="actDirect" class="chip">直连</button>
+          <button id="actReject" class="chip chip-red">拦截</button>
+          <button id="actClear" class="chip hidden">恢复</button>
+        </div>
+        <button id="actMitm" class="drawer-row">
+          <span id="actMitmText">加入 HTTPS 抓包白名单</span>
+        </button>
+      </div>
+    </div>
+
+    <button id="adblockRow" class="item">
+      <span id="adblockDot" class="dot dot-gray"></span>
+      <span class="lbl">广告拦截</span>
+      <span id="adblockState" class="pill">关</span>
+    </button>
+
+    <button id="consoleRow" class="item">
+      <span class="ico ico-sys">⚙</span>
+      <span class="lbl">控制台与选项</span>
+      <span class="sub">↗</span>
+    </button>
+
+    <div id="toast" class="toast hidden"></div>
+  </div>
+
+  <!-- View 2: Failed Resources Batch Condition Panel (ZeroOmega-style) -->
+  <div id="failedView" class="panel hidden">
+    <div class="panel-head">
+      <button id="backBtn" class="back-btn">‹ 返回</button>
+      <span class="panel-title">未加载资源域名</span>
+    </div>
+    <div class="panel-desc">
+      以下域名在当前页面加载失败。勾选后可一键批量设为走代理、直连或拦截（同步生效至 Ferry）。
+    </div>
+    <div id="failedList" class="failed-list"></div>
+
+    <div class="panel-foot">
+      <label class="foot-lbl">对选中域名应用规则</label>
+      <select id="batchTarget">
+        <option value="PROXY">走代理 (PROXY)</option>
+        <option value="DIRECT">直接连接 (DIRECT)</option>
+        <option value="REJECT">拦截域名 (REJECT)</option>
+      </select>
+      <div class="foot-actions">
+        <button id="batchCancelBtn" class="pbtn">取消</button>
+        <button id="batchApplyBtn" class="pbtn pbtn-primary">添加并刷新</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
