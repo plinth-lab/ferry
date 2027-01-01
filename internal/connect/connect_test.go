@@ -409,8 +409,9 @@ func TestQuickPanelPinboardsAndIngest(t *testing.T) {
 		t.Fatalf("PinQuickClip failed: %+v err=%v", pinned, err)
 	}
 	title := "Ferry Repo"
-	upd, err := mgr.UpdateQuickClip(pinned.ID, &title, nil)
-	if err != nil || upd.Title != "Ferry Repo" {
+	kw := ";ferry"
+	upd, err := mgr.UpdateQuickClip(pinned.ID, &title, nil, &kw)
+	if err != nil || upd.Title != "Ferry Repo" || upd.Keyword != ";ferry" {
 		t.Fatalf("UpdateQuickClip failed: %+v err=%v", upd, err)
 	}
 

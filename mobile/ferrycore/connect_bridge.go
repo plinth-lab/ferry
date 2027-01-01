@@ -423,8 +423,8 @@ func ConnectQuickDeleteBoard(id string) error {
 	return cm.DeletePinboard(id)
 }
 
-// ConnectQuickAddSnippet adds a text/link snippet directly into a Pinboard on Android.
-func ConnectQuickAddSnippet(boardID, title, text string) (string, error) {
+// ConnectQuickAddSnippet adds a text/link snippet (with optional trigger keyword) directly into a Pinboard on Android.
+func ConnectQuickAddSnippet(boardID, title, text, keyword string) (string, error) {
 	cm, err := requireConnectMgr()
 	if err != nil {
 		return "", err
@@ -433,6 +433,7 @@ func ConnectQuickAddSnippet(boardID, title, text string) (string, error) {
 	item, err := cm.IngestQuickClip(connect.IngestQuickClipReq{
 		Title:        strings.TrimSpace(title),
 		Text:         text,
+		Keyword:      strings.TrimSpace(keyword),
 		PinboardID:   strings.TrimSpace(boardID),
 		SourceDevice: st.DeviceName,
 	})
@@ -443,15 +444,16 @@ func ConnectQuickAddSnippet(boardID, title, text string) (string, error) {
 	return string(raw), nil
 }
 
-// ConnectQuickUpdateItem updates a pinned clip's title and text.
-func ConnectQuickUpdateItem(id, title, text string) (string, error) {
+// ConnectQuickUpdateItem updates a pinned clip's title, text, and optional trigger keyword.
+func ConnectQuickUpdateItem(id, title, text, keyword string) (string, error) {
 	cm, err := requireConnectMgr()
 	if err != nil {
 		return "", err
 	}
 	t := title
 	body := text
-	item, err := cm.UpdateQuickClip(id, &t, &body)
+	kw := keyword
+	item, err := cm.UpdateQuickClip(id, &t, &body, &kw)
 	if err != nil {
 		return "", err
 	}
@@ -466,4 +468,18 @@ func ConnectQuickDeleteItem(id string) error {
 		return err
 	}
 	return cm.DeleteQuickClip(id)
+}
+
+// ConnectQuickPinItem pins a history item into a Pinboard or moves a pinned clip to another Pinboard.
+func ConnectQuickPinItem(itemID, boardID string) (string, error) {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return "", err
+	}
+	item, err := cm.PinQuickClip(strings.TrimSpace(itemID), strings.TrimSpace(boardID))
+	if err != nil {
+		return "", err
+	}
+	raw, _ := json.Marshal(item)
+	return string(raw), nil
 }

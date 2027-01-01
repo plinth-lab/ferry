@@ -102,3 +102,64 @@ func TestConnectBridgeEndToEndEncryptedOffer(t *testing.T) {
 		t.Fatalf("expected live ConnectEventListener callbacks, got 0")
 	}
 }
+
+func TestConnectBridgePinboardsCRUD(t *testing.T) {
+	dir := t.TempDir()
+	if err := Init(dir, nil); err != nil {
+		t.Fatalf("Init: %v", err)
+	}
+	b1JSON, err := ConnectQuickCreateBoard("工作常用", "blue")
+	if err != nil {
+		t.Fatalf("CreateBoard: %v", err)
+	}
+	var b1 connect.Pinboard
+	if err := json.Unmarshal([]byte(b1JSON), &b1); err != nil || b1.ID == "" {
+		t.Fatalf("bad board1: %s err=%v", b1JSON, err)
+	}
+	b2JSON, err := ConnectQuickCreateBoard("代码片段", "purple")
+	if err != nil {
+		t.Fatalf("CreateBoard2: %v", err)
+	}
+	var b2 connect.Pinboard
+	_ = json.Unmarshal([]byte(b2JSON), &b2)
+
+	itJSON, err := ConnectQuickAddSnippet(b1.ID, "部署命令", "make deploy-prod", ";dep")
+	if err != nil {
+		t.Fatalf("AddSnippet: %v", err)
+	}
+	var it connect.QuickClipItem
+	if err := json.Unmarshal([]byte(itJSON), &it); err != nil || it.PinboardID != b1.ID {
+		t.Fatalf("bad snippet: %s err=%v", itJSON, err)
+	}
+
+	updJSON, err := ConnectQuickUpdateItem(it.ID, "生产发布", "make deploy-prod --force", ";prod")
+	if err != nil {
+		t.Fatalf("UpdateItem: %v", err)
+	}
+	var upd connect.QuickClipItem
+	_ = json.Unmarshal([]byte(updJSON), &upd)
+	if upd.Title != "生产发布" || upd.Text != "make deploy-prod --force" || upd.Keyword != ";prod" {
+		t.Fatalf("unexpected updated item: %+v", upd)
+	}
+
+	movedJSON, err := ConnectQuickPinItem(it.ID, b2.ID)
+	if err != nil {
+		t.Fatalf("PinItem move: %v", err)
+	}
+	var moved connect.QuickClipItem
+	_ = json.Unmarshal([]byte(movedJSON), &moved)
+	if moved.PinboardID != b2.ID {
+		t.Fatalf("expected moved to %s, got %+v", b2.ID, moved)
+	}
+
+	stateRaw := ConnectQuickStateJSON()
+	if bytes.Contains([]byte(stateRaw), []byte("ocr_text")) {
+		t.Fatalf("unexpected ocr_text in state JSON: %s", stateRaw)
+	}
+	if err := ConnectQuickDeleteItem(moved.ID); err != nil {
+		t.Fatalf("DeleteItem: %v", err)
+	}
+	if err := ConnectQuickDeleteBoard(b1.ID); err != nil {
+		t.Fatalf("DeleteBoard: %v", err)
+	}
+}

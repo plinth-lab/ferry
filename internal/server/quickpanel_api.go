@@ -98,14 +98,15 @@ func (s *Server) handleQuickItems(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodPatch, http.MethodPost:
 		var req struct {
-			Title *string `json:"title"`
-			Text  *string `json:"text"`
+			Title   *string `json:"title"`
+			Text    *string `json:"text"`
+			Keyword *string `json:"keyword"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		item, err := s.connect.UpdateQuickClip(id, req.Title, req.Text)
+		item, err := s.connect.UpdateQuickClip(id, req.Title, req.Text, req.Keyword)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return

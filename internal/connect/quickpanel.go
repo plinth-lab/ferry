@@ -41,6 +41,7 @@ type QuickClipItem struct {
 	Kind           string `json:"kind"` // "text" | "link" | "image" | "file"
 	Title          string `json:"title,omitempty"`
 	Text           string `json:"text,omitempty"`
+	Keyword        string `json:"keyword,omitempty"`
 	CharCount      int    `json:"char_count,omitempty"`
 	ImageID        string `json:"image_id,omitempty"`
 	Width          int    `json:"width,omitempty"`
@@ -63,6 +64,7 @@ type IngestQuickClipReq struct {
 	Kind           string `json:"kind,omitempty"`
 	Title          string `json:"title,omitempty"`
 	Text           string `json:"text,omitempty"`
+	Keyword        string `json:"keyword,omitempty"`
 	ImageBase64    string `json:"image_base64,omitempty"`
 	Width          int    `json:"width,omitempty"`
 	Height         int    `json:"height,omitempty"`
@@ -375,6 +377,7 @@ func (m *Manager) IngestQuickClip(req IngestQuickClipReq) (QuickClipItem, error)
 			Kind:           kind,
 			Title:          strings.TrimSpace(req.Title),
 			Text:           req.Text,
+			Keyword:        normalizeKeyword(req.Keyword),
 			CharCount:      utf8.RuneCountInString(req.Text),
 			Width:          req.Width,
 			Height:         req.Height,
@@ -793,8 +796,8 @@ func (m *Manager) PinQuickClip(itemID, targetBoardID string) (QuickClipItem, err
 	return pinned, nil
 }
 
-// UpdateQuickClip edits a card's custom title or text content.
-func (m *Manager) UpdateQuickClip(id string, title, text *string) (QuickClipItem, error) {
+// UpdateQuickClip edits a card's custom title, text content, or optional text-expansion trigger keyword.
+func (m *Manager) UpdateQuickClip(id string, title, text, keyword *string) (QuickClipItem, error) {
 	m.mu.Lock()
 	updateList := func(list []QuickClipItem) (QuickClipItem, bool) {
 		for i := range list {
@@ -807,6 +810,9 @@ func (m *Manager) UpdateQuickClip(id string, title, text *string) (QuickClipItem
 					list[i].CharCount = utf8.RuneCountInString(*text)
 					list[i].Kind = detectClipKind("", *text)
 					list[i].ContentHash = "txt:" + hashText(*text)
+				}
+				if keyword != nil {
+					list[i].Keyword = normalizeKeyword(*keyword)
 				}
 				return list[i], true
 			}
@@ -951,4 +957,19 @@ func (m *Manager) BumpQuickClip(id string) (QuickClipItem, bool) {
 	}
 	m.mu.Unlock()
 	return QuickClipItem{}, false
+}
+
+func normalizeKeyword(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", "")
+	s = strings.ReplaceAll(s, "\t", "")
+	runes := []rune(s)
+	if len(runes) > 32 {
+		return string(runes[:32])
+	}
+	return s
 }
