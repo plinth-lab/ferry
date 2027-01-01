@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"crypto/x509"
@@ -119,6 +120,7 @@ func TestMITM_HTTPS_Mock_Rewrite_And_Breakpoint(t *testing.T) {
 		t.Fatalf("NewManager: %v", err)
 	}
 	mgr.SetDirectUpstream(true)
+	mgr.SetUpstreamRootCAs(backend.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs)
 	if err := mgr.Sync(); err != nil {
 		t.Fatalf("mgr.Sync: %v", err)
 	}
@@ -685,6 +687,7 @@ func TestMITM_LargeFileStreamingZeroTruncation(t *testing.T) {
 		t.Fatal(err)
 	}
 	mgr.SetDirectUpstream(true)
+	mgr.SetUpstreamRootCAs(backend.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs)
 	if err := mgr.Sync(); err != nil {
 		t.Fatal(err)
 	}
@@ -851,6 +854,9 @@ func TestMITM_SSEStreamingRealTimeAndZeroTruncation(t *testing.T) {
 			t.Fatal(err)
 		}
 		mgr.SetDirectUpstream(true)
+		if useHTTPS {
+			mgr.SetUpstreamRootCAs(srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs)
+		}
 		if err := mgr.Sync(); err != nil {
 			t.Fatal(err)
 		}
@@ -912,4 +918,151 @@ func TestMITM_SSEStreamingRealTimeAndZeroTruncation(t *testing.T) {
 
 	t.Run("HTTPS_MITM_SSE", func(t *testing.T) { runSSECase(t, true) })
 	t.Run("HTTP_Proxy_SSE", func(t *testing.T) { runSSECase(t, false) })
+}
+
+
+func TestMITM_UpstreamTLSVerificationRejectsUntrustedByDefault(t *testing.T) {
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "secret")
+	}))
+	defer backend.Close()
+
+	store, err := config.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *config.Settings) error {
+		c.MitmEnabled = true
+		c.MitmPort = pickFreePort(t)
+		c.MitmDecryptMode = "all"
+		c.MitmInsecureUpstream = false
+		return nil
+	})
+
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetDirectUpstream(true)
+	if err := mgr.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Stop()
+
+	caPool := x509.NewCertPool()
+	caPool.AppendCertsFromPEM(mgr.CA().CertPEM())
+	proxyURL, _ := url.Parse("http:" + "//" + mgr.Status().ListenAddr)
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			Proxy:           http.ProxyURL(proxyURL),
+			TLSClientConfig: &tls.Config{RootCAs: caPool},
+		},
+	}
+
+	resp, err := client.Get(backend.URL + "/check")
+	if err == nil {
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK {
+			t.Fatalf("expected untrusted upstream TLS server to fail verification, got 200 OK")
+		}
+	}
+}
+
+func TestMITM_PrematureUpstreamDisconnectAbortsWithoutFakeSuccess(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			c, aerr := ln.Accept()
+			if aerr != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				buf := make([]byte, 2048)
+				_, _ = conn.Read(buf)
+				_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 4096\r\n\r\npartial-data-only")
+			}(c)
+		}
+	}()
+
+	store, err := config.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = store.Update(func(c *config.Settings) error {
+		c.MitmEnabled = true
+		c.MitmPort = pickFreePort(t)
+		c.MitmRules = []config.MitmRule{
+			{
+				ID:          "rw-1",
+				Name:        "Body Rewrite",
+				Enabled:     true,
+				Action:      "rewrite",
+				URLPattern:  "127.0.0.1",
+				ReplaceFind: "foo",
+				ReplaceWith: "bar",
+			},
+		}
+		return nil
+	})
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetDirectUpstream(true)
+	if err := mgr.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Stop()
+
+	proxyURL, _ := url.Parse("http:" + "//" + mgr.Status().ListenAddr)
+	client := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
+	}
+	resp, err := client.Get("http:" + "//" + ln.Addr().String() + "/truncated")
+	if err == nil {
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && string(body) == "partial-data-only" {
+			t.Fatalf("MITM silently forwarded truncated upstream body as 200 OK!")
+		}
+	}
+}
+
+func TestMITM_ReplayRejectsTruncatedAndBinaryBody(t *testing.T) {
+	store, err := config.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.flows.Save(&FlowRecord{
+		ID:           "f-trunc",
+		Method:       "POST",
+		URL:          "http:" + "//127.0.0.1:1/upload",
+		Decrypted:    true,
+		ReqBody:      "truncated-prefix",
+		ReqTruncated: true,
+	})
+	mgr.flows.Save(&FlowRecord{
+		ID:        "f-bin",
+		Method:    "POST",
+		URL:       "http:" + "//127.0.0.1:1/bin",
+		Decrypted: true,
+		ReqBody:   "<binary payload: 4096 bytes>",
+	})
+	if _, err := mgr.Replay(context.Background(), "f-trunc"); err == nil {
+		t.Fatalf("expected Replay to reject truncated request body")
+	}
+	if _, err := mgr.Replay(context.Background(), "f-bin"); err == nil {
+		t.Fatalf("expected Replay to reject binary placeholder body")
+	}
 }

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"path"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 
 	"ferry/internal/autostart"
@@ -44,6 +46,7 @@ type Server struct {
 	onSysProxyChanged  func(enabled bool)
 	onRestartRequested func()
 	httpServer        *http.Server
+	hostsMu           sync.Mutex
 }
 
 func New(store *config.Store, engine *core.Engine, profiles *profile.Manager, mitmMgr *mitm.Manager, connectMgr *connect.Manager, tunnelMgr *tunnel.Manager, execPath, version string, onSysProxyChanged func(bool), onRestartRequested func()) *Server {
@@ -190,6 +193,23 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 func (s *Server) localGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 1. DNS-Rebinding defense: strictly validate Host header against loopback / configured UIAddr.
+		if r.Host != "" && !s.isTrustedHost(r.Host) {
+			writeError(w, http.StatusForbidden, "untrusted host header blocked")
+			return
+		}
+		isMutating := r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions
+		// 2. Reject browser Fetch Metadata cross-site mutations (even if Origin were omitted).
+		if isMutating && strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+			writeError(w, http.StatusForbidden, "cross-site mutation blocked")
+			return
+		}
+		// 3. Privileged control mutations must originate from loopback peers.
+		if isMutating && isPrivilegedMutationPath(r.URL.Path) && r.RemoteAddr != "" && !isLoopbackRemoteAddr(r.RemoteAddr) {
+			writeError(w, http.StatusForbidden, "privileged operation requires loopback caller")
+			return
+		}
+
 		origin := r.Header.Get("Origin")
 		if origin != "" {
 			if isTrustedLocalOrigin(origin) {
@@ -201,13 +221,43 @@ func (s *Server) localGuard(next http.Handler) http.Handler {
 					w.WriteHeader(http.StatusNoContent)
 					return
 				}
-			} else if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			} else if isMutating {
 				writeError(w, http.StatusForbidden, "cross-origin mutation blocked")
 				return
 			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) isTrustedHost(hostHeader string) bool {
+	h := strings.ToLower(strings.TrimSpace(hostHeader))
+	if parsed, _, err := net.SplitHostPort(h); err == nil {
+		h = parsed
+	}
+	h = strings.Trim(h, "[]")
+	if h == "127.0.0.1" || h == "localhost" || h == "::1" {
+		return true
+	}
+	if s.store != nil {
+		uiHost := strings.ToLower(strings.TrimSpace(s.store.Get().UIAddr))
+		if parsed, _, err := net.SplitHostPort(uiHost); err == nil {
+			uiHost = strings.Trim(parsed, "[]")
+		}
+		if uiHost != "" && uiHost != "0.0.0.0" && uiHost != "::" && h == uiHost {
+			return true
+		}
+	}
+	return false
+}
+
+func isPrivilegedMutationPath(path string) bool {
+	return path == "/api/devtools/ports/kill" ||
+		path == "/api/restart" ||
+		path == "/api/settings" ||
+		path == "/api/tunnel/config" ||
+		strings.HasPrefix(path, "/api/tunnel/rules") ||
+		strings.HasPrefix(path, "/api/devtools/hosts")
 }
 
 func isTrustedLocalOrigin(origin string) bool {
@@ -218,8 +268,21 @@ func isTrustedLocalOrigin(origin string) bool {
 	if err != nil {
 		return false
 	}
+	if u.Scheme != "http" && u.Scheme != "https" {
+		return false
+	}
 	h := strings.ToLower(u.Hostname())
-	return h == "127.0.0.1" || h == "localhost" || h == "::1" || strings.HasSuffix(h, ".localhost")
+	return h == "127.0.0.1" || h == "localhost" || h == "::1"
+}
+
+// redactSettings strips all stored secrets before returning Settings in any HTTP API response.
+func redactSettings(st config.Settings) config.Settings {
+	st.ControllerSecret = ""
+	st.Tunnel.Token = ""
+	st.Sync.Password = ""
+	st.Sync.SecretKey = ""
+	st.Sync.Passphrase = ""
+	return st
 }
 
 func (s *Server) mihomoProxyHandler() http.Handler {
@@ -320,9 +383,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
 	}
-	st := s.store.Get()
-	st.ControllerSecret = "" // never expose controller secret to browser; /mihomo/* injects it
-	st.Tunnel.Token = ""     // never expose relay token in status payload
+	st := redactSettings(s.store.Get())
 	sp, _ := sysproxy.Status()
 	as, _ := autostart.Status()
 	var mitmStatus any
@@ -505,8 +566,7 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	updated.ControllerSecret = ""
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": updated})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "settings": redactSettings(updated)})
 }
 
 func (s *Server) handleReload(w http.ResponseWriter, r *http.Request) {

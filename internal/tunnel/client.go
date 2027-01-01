@@ -93,11 +93,12 @@ type connIdentity struct {
 type Manager struct {
 	store *config.Store
 
+	lifecycleMu       sync.Mutex
 	mu                sync.Mutex
 	running           bool
 	stopCh            chan struct{}
 	wakeCh            chan struct{}
-	wg                sync.WaitGroup
+	supervisorDone    chan struct{}
 	state             string
 	sessionID         string
 	relayBaseDomain   string
@@ -107,11 +108,13 @@ type Manager struct {
 	lastError         string
 	activeMux         *MuxSession
 	activeIdent       connIdentity
+	appliedSyncGen    uint64
 	bindings          map[string]TunnelBinding
 	counters          map[string]*ruleCounters
 
 	syncMu   sync.Mutex
 	syncSeq  atomic.Uint32
+	syncGen  atomic.Uint64
 	syncWait map[uint32]chan SyncTunnelsResponse
 
 	totalActive atomic.Int64
@@ -162,11 +165,17 @@ func (m *Manager) deviceIdentity() (string, string) {
 }
 
 // Sync reconciles the running tunnel client with persisted Settings.Tunnel.
-// Never returns a fatal error that would impact the proxy core.
+// Serialized by lifecycleMu so concurrent Sync/Stop/Reconnect transitions never race.
 func (m *Manager) Sync() error {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	return m.syncLocked()
+}
+
+func (m *Manager) syncLocked() error {
 	cfg := m.store.Get().Tunnel
 	if !cfg.Enabled || strings.TrimSpace(cfg.ServerAddr) == "" || strings.TrimSpace(cfg.Token) == "" {
-		m.Stop()
+		m.stopLocked()
 		if cfg.Enabled {
 			m.mu.Lock()
 			m.state = "error"
@@ -180,21 +189,16 @@ func (m *Manager) Sync() error {
 		return nil
 	}
 
-	wantIdent := connIdentity{
-		serverAddr:         strings.TrimSpace(cfg.ServerAddr),
-		token:              cfg.Token,
-		useTLS:             cfg.UseTLS,
-		insecureSkipVerify: cfg.InsecureSkipVerify,
-		serverName:         strings.TrimSpace(cfg.ServerName),
-	}
+	wantIdent := connIdentityFromConfig(cfg)
 
 	m.mu.Lock()
 	if m.running {
 		if m.activeMux != nil && !m.activeMux.IsClosed() && m.activeIdent == wantIdent {
 			mux := m.activeMux
 			m.mu.Unlock()
+			gen := m.syncGen.Add(1)
 			// Fast path: hot-sync tunnel rules over live mux without dropping existing streams!
-			go m.pushDynamicTunnels(mux, enabledTunnelSpecs(cfg.Rules))
+			go m.pushDynamicTunnels(mux, gen, enabledTunnelSpecs(cfg.Rules))
 			return nil
 		}
 		// Connection parameters changed or disconnected: drop current session and wake supervisor immediately.
@@ -206,23 +210,27 @@ func (m *Manager) Sync() error {
 		return nil
 	}
 
+	stopCh := make(chan struct{})
+	wakeCh := make(chan struct{}, 1)
+	doneCh := make(chan struct{})
 	m.running = true
-	m.stopCh = make(chan struct{})
-	m.wakeCh = make(chan struct{}, 1)
+	m.stopCh = stopCh
+	m.wakeCh = wakeCh
+	m.supervisorDone = doneCh
 	m.state = "connecting"
 	m.lastError = ""
 	m.reconnectAttempts = 0
-	stopCh := m.stopCh
-	wakeCh := m.wakeCh
-	m.wg.Add(1)
+	m.appliedSyncGen = 0
 	m.mu.Unlock()
 
-	go m.supervisorLoop(stopCh, wakeCh)
+	go m.supervisorLoop(stopCh, wakeCh, doneCh)
 	return nil
 }
 
 // Reconnect drops any active session and triggers immediate redial.
 func (m *Manager) Reconnect() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
 	m.mu.Lock()
 	running := m.running
 	if m.activeMux != nil {
@@ -232,12 +240,18 @@ func (m *Manager) Reconnect() {
 	if running {
 		m.signalWake()
 	} else {
-		_ = m.Sync()
+		_ = m.syncLocked()
 	}
 }
 
 // Stop terminates the tunnel supervisor and active control session cleanly.
 func (m *Manager) Stop() {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	m.stopLocked()
+}
+
+func (m *Manager) stopLocked() {
 	m.mu.Lock()
 	if !m.running {
 		m.state = "disabled"
@@ -247,9 +261,11 @@ func (m *Manager) Stop() {
 		return
 	}
 	stopCh := m.stopCh
+	doneCh := m.supervisorDone
 	mux := m.activeMux
 	m.running = false
 	m.activeMux = nil
+	m.supervisorDone = nil
 	m.state = "disabled"
 	m.sessionID = ""
 	m.connectedAt = 0
@@ -262,7 +278,19 @@ func (m *Manager) Stop() {
 	if mux != nil {
 		_ = mux.Close()
 	}
-	m.wg.Wait()
+	if doneCh != nil {
+		<-doneCh
+	}
+}
+
+func connIdentityFromConfig(cfg config.TunnelConfig) connIdentity {
+	return connIdentity{
+		serverAddr:         strings.TrimSpace(cfg.ServerAddr),
+		token:              cfg.Token,
+		useTLS:             cfg.UseTLS,
+		insecureSkipVerify: cfg.InsecureSkipVerify,
+		serverName:         strings.TrimSpace(cfg.ServerName),
+	}
 }
 
 func (m *Manager) signalWake() {
@@ -361,8 +389,8 @@ func (m *Manager) TestConnection(ctx context.Context, cfg config.TunnelConfig) (
 	}, nil
 }
 
-func (m *Manager) supervisorLoop(stopCh <-chan struct{}, wakeCh <-chan struct{}) {
-	defer m.wg.Done()
+func (m *Manager) supervisorLoop(stopCh <-chan struct{}, wakeCh <-chan struct{}, doneCh chan struct{}) {
+	defer close(doneCh)
 	backoff := clientBackoffMin
 
 	for {
@@ -431,20 +459,22 @@ func (m *Manager) supervisorLoop(stopCh <-chan struct{}, wakeCh <-chan struct{})
 			continue
 		}
 
-		// Connected successfully!
+		// Connected successfully — re-verify config didn't change mid-handshake (P1-11).
+		ident := connIdentityFromConfig(cfg)
+		latestCfg := m.store.Get().Tunnel
+		if !latestCfg.Enabled || connIdentityFromConfig(latestCfg) != ident {
+			_ = conn.Close()
+			backoff = clientBackoffMin
+			continue
+		}
+
 		backoff = clientBackoffMin
 		mux := NewMuxSession(conn, false, m.handleIncomingStream, m.handleControlFrame)
-		ident := connIdentity{
-			serverAddr:         strings.TrimSpace(cfg.ServerAddr),
-			token:              cfg.Token,
-			useTLS:             cfg.UseTLS,
-			insecureSkipVerify: cfg.InsecureSkipVerify,
-			serverName:         strings.TrimSpace(cfg.ServerName),
-		}
 
 		m.mu.Lock()
 		m.activeMux = mux
 		m.activeIdent = ident
+		m.appliedSyncGen = m.syncGen.Add(1)
 		m.state = "connected"
 		m.sessionID = authResp.SessionID
 		m.relayBaseDomain = authResp.BaseDomain
@@ -554,7 +584,7 @@ func (m *Manager) handleControlFrame(f Frame) {
 	}
 }
 
-func (m *Manager) pushDynamicTunnels(mux *MuxSession, specs []TunnelSpec) {
+func (m *Manager) pushDynamicTunnels(mux *MuxSession, gen uint64, specs []TunnelSpec) {
 	if mux == nil || mux.IsClosed() {
 		return
 	}
@@ -575,6 +605,11 @@ func (m *Manager) pushDynamicTunnels(mux *MuxSession, specs []TunnelSpec) {
 		StreamID: seq,
 		Payload:  marshalJSON(SyncTunnelsRequest{Tunnels: specs}),
 	}); err != nil {
+		m.mu.Lock()
+		if m.activeMux == mux {
+			m.lastError = "动态同步隧道规则失败: " + err.Error()
+		}
+		m.mu.Unlock()
 		return
 	}
 
@@ -582,15 +617,24 @@ func (m *Manager) pushDynamicTunnels(mux *MuxSession, specs []TunnelSpec) {
 	defer timer.Stop()
 	select {
 	case resp, ok := <-ch:
-		if ok && resp.OK {
-			m.mu.Lock()
-			if m.activeMux == mux {
+		m.mu.Lock()
+		if m.activeMux == mux && gen >= m.appliedSyncGen {
+			if ok && resp.OK {
+				m.appliedSyncGen = gen
 				m.applyBindingsLocked(resp.Bindings)
+				m.lastError = ""
+			} else if ok && resp.Error != "" {
+				m.lastError = "隧道规则同步被拒: " + resp.Error
 			}
-			m.mu.Unlock()
 		}
+		m.mu.Unlock()
 	case <-mux.Done():
 	case <-timer.C:
+		m.mu.Lock()
+		if m.activeMux == mux && gen >= m.appliedSyncGen {
+			m.lastError = "动态同步隧道规则超时"
+		}
+		m.mu.Unlock()
 	}
 }
 
@@ -610,10 +654,15 @@ func (m *Manager) findEnabledRule(tunnelID string) (config.TunnelRule, bool) {
 func (m *Manager) handleIncomingStream(stream *MuxStream, payload OpenPayload) {
 	defer stream.Close()
 
-	// Strict security allowlist: ONLY dial local addresses explicitly configured and enabled in Tunnel.Rules.
+	// Strict security allowlist: ONLY dial local addresses explicitly configured and enabled in Tunnel.Rules,
+	// and enforce loopback-only destination unless AllowNonLoopback was explicitly opted in locally (P1-12).
 	rule, ok := m.findEnabledRule(payload.TunnelID)
 	if !ok {
 		_ = stream.SendOpenAck(false, fmt.Sprintf("tunnel %q is disabled or not found", payload.TunnelID))
+		return
+	}
+	if !IsLoopbackLocalAddr(rule.LocalAddr) && !rule.AllowNonLoopback {
+		_ = stream.SendOpenAck(false, fmt.Sprintf("tunnel %q target %s blocked (loopback-only policy)", payload.TunnelID, rule.LocalAddr))
 		return
 	}
 
@@ -652,23 +701,30 @@ func (m *Manager) handleIncomingStream(stream *MuxStream, payload OpenPayload) {
 		}
 	}
 
+	const halfCloseDrainGrace = 5 * time.Second
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(localConn, streamReader)
+		n, err := io.Copy(localConn, streamReader)
 		rc.in.Add(n)
 		m.totalIn.Add(n)
 		if tc, ok := localConn.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
+		if err != nil {
+			_ = localConn.SetReadDeadline(time.Now().Add(halfCloseDrainGrace))
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(stream, localConn)
+		n, err := io.Copy(stream, localConn)
 		rc.out.Add(n)
 		m.totalOut.Add(n)
 		_ = stream.CloseWrite()
+		if err != nil {
+			_ = stream.SetReadDeadline(time.Now().Add(halfCloseDrainGrace))
+		}
 	}()
 	wg.Wait()
 }
@@ -765,7 +821,7 @@ func dialAndAuth(ctx context.Context, cfg config.TunnelConfig, deviceID, deviceN
 		DeviceName: deviceName,
 		Timestamp:  now,
 		Nonce:      nonce,
-		Signature:  SignAuth(cfg.Token, deviceID, now, nonce),
+		Signature:  SignAuth(cfg.Token, deviceID, now, nonce, specs...),
 		Tunnels:    specs,
 	}
 	if err := WriteFrame(conn, Frame{Type: FrameAuth, Payload: marshalJSON(req)}); err != nil {

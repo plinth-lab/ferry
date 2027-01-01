@@ -1473,12 +1473,59 @@ func (m *Manager) handleMobileEvents(w http.ResponseWriter, r *http.Request) {
 			_, _ = fmt.Fprintf(w, ": ping\n\n")
 			flusher.Flush()
 		case ev := <-ch:
-			if ev.Type == "clipboard" {
-				if item, ok := ev.Payload.(ClipboardItem); ok && item.GroupID != dev.GroupID {
-					continue
-				}
+			// Re-authorize device on every outbound SSE event using current membership;
+			// terminate stream immediately if device was revoked/removed.
+			m.mu.RLock()
+			curDev, stillPaired := m.devices[dev.ID]
+			if !stillPaired {
+				m.mu.RUnlock()
+				return
 			}
-			if raw, err := json.Marshal(ev); err == nil {
+			allowed := true
+			outEv := ev
+			switch ev.Type {
+			case "clipboard":
+				if item, ok := ev.Payload.(ClipboardItem); ok {
+					grp := m.groups[item.GroupID]
+					if grp == nil || !grp.ClipboardEnabled || !m.deviceInGroupLocked(curDev, item.GroupID) {
+						allowed = false
+					}
+				} else {
+					allowed = false
+				}
+			case "message_added":
+				if msg, ok := ev.Payload.(ChatMessage); ok {
+					if !m.deviceInGroupLocked(curDev, msg.GroupID) {
+						allowed = false
+					}
+				} else {
+					allowed = false
+				}
+			case "messages_cleared", "clipboard_cleared":
+				if pMap, ok := ev.Payload.(map[string]any); ok {
+					if gid, _ := pMap["group_id"].(string); gid != "" && !m.deviceInGroupLocked(curDev, gid) {
+						allowed = false
+					}
+				}
+			case "device_updated", "status_changed":
+				// Never broadcast full desktop Status (contains pair_pin / pair_token / pair_urls / all devices) to mobile SSE.
+				outEv = Event{
+					Type: ev.Type,
+					Payload: map[string]any{
+						"device_id":   curDev.ID,
+						"group_id":    curDev.GroupID,
+						"auto_accept": curDev.AutoAccept,
+					},
+				}
+			case "offer_added", "offers_updated", "transfer_pending", "transfer_resolved":
+				// Desktop approval queue events are desktop-only; strip payload for mobile clients.
+				allowed = false
+			}
+			m.mu.RUnlock()
+			if !allowed {
+				continue
+			}
+			if raw, err := json.Marshal(outEv); err == nil {
 				_, _ = fmt.Fprintf(w, "data: %s\n\n", raw)
 				flusher.Flush()
 			}

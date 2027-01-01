@@ -1154,3 +1154,16 @@ int ferryQuickAccessibilityGranted(void) {
 const char *ferryQuickHotkeyLabel(void) {
     return gHotkeyLabel;
 }
+
+
+void ferryQuickNotifySyncResult(int ok, int count, const char *errMsg) {
+    NSString *errStr = errMsg ? [NSString stringWithUTF8String:errMsg] : @"未知错误";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ferryQuickSyncMetaJS();
+        if (ok) {
+            ferryQuickEvalToast([NSString stringWithFormat:@"已同步 %d 条触发词", count]);
+        } else {
+            ferryQuickEvalToast([NSString stringWithFormat:@"同步触发词失败：%@", errStr]);
+        }
+    });
+}

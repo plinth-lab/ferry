@@ -547,36 +547,14 @@ func ApplySnapshot(st *config.Store, snap ConfigSnapshot, strategy string) error
 			cfg.AutoRegionGroups = snap.AutoRegionGroups
 			cfg.HostsEnabled = snap.HostsEnabled
 			cfg.Hosts = cloneMap(snap.Hosts)
-			if len(snap.HostsProfiles) > 0 {
+			if snap.HostsProfiles != nil {
 				cfg.HostsProfiles = cloneHostsProfiles(snap.HostsProfiles)
 				config.SyncHostsFromProfiles(cfg)
+			} else if len(snap.Hosts) == 0 {
+				cfg.HostsProfiles = nil
 			}
 			if snap.Tunnel != nil {
-				if cfg.Tunnel.ServerAddr == "" && snap.Tunnel.ServerAddr != "" {
-					cfg.Tunnel.ServerAddr = snap.Tunnel.ServerAddr
-					cfg.Tunnel.Token = snap.Tunnel.Token
-					cfg.Tunnel.UseTLS = snap.Tunnel.UseTLS
-					cfg.Tunnel.InsecureSkipVerify = snap.Tunnel.InsecureSkipVerify
-					cfg.Tunnel.ServerName = snap.Tunnel.ServerName
-					cfg.Tunnel.BaseDomain = snap.Tunnel.BaseDomain
-				}
-				if len(snap.Tunnel.Rules) > 0 {
-					byID := make(map[string]int, len(cfg.Tunnel.Rules))
-					for i, r := range cfg.Tunnel.Rules {
-						byID[r.ID] = i
-					}
-					for _, nr := range snap.Tunnel.Rules {
-						if idx, ok := byID[nr.ID]; ok {
-							cfg.Tunnel.Rules[idx] = nr
-						} else {
-							byID[nr.ID] = len(cfg.Tunnel.Rules)
-							cfg.Tunnel.Rules = append(cfg.Tunnel.Rules, nr)
-						}
-					}
-				}
-			}
-			if snap.Tunnel != nil {
-				cfg.Tunnel = *cloneTunnelConfig(*snap.Tunnel)
+				applyTunnelSnapshot(&cfg.Tunnel, *snap.Tunnel, true)
 			}
 			cfg.CustomRoutes = append([]config.RouteRule(nil), snap.CustomRoutes...)
 			cfg.CustomGroups = append([]config.CustomGroup(nil), snap.CustomGroups...)
@@ -737,6 +715,9 @@ func ApplySnapshot(st *config.Store, snap ConfigSnapshot, strategy string) error
 				}
 				config.SyncHostsFromProfiles(cfg)
 			}
+			if snap.Tunnel != nil {
+				applyTunnelSnapshot(&cfg.Tunnel, *snap.Tunnel, false)
+			}
 		}
 		return nil
 	})
@@ -847,15 +828,96 @@ func mergeHostsProfiles3Way(
 }
 
 
+// cloneTunnelConfig produces a sanitized, device-safe cloud snapshot of TunnelConfig.
+// Security (P1-12): Enabled and Token remain strictly device-local so cloud sync never
+// auto-exposes local services on another machine or replicates shared relay secrets.
 func cloneTunnelConfig(in config.TunnelConfig) *config.TunnelConfig {
-	if !in.Enabled && in.ServerAddr == "" && in.Token == "" && len(in.Rules) == 0 {
+	if in.ServerAddr == "" && in.BaseDomain == "" && len(in.Rules) == 0 {
 		return nil
 	}
-	cp := in
-	if in.Rules != nil {
-		cp.Rules = append([]config.TunnelRule(nil), in.Rules...)
+	cp := config.TunnelConfig{
+		Enabled:            false,
+		ServerAddr:         in.ServerAddr,
+		Token:              "",
+		UseTLS:             in.UseTLS,
+		InsecureSkipVerify: in.InsecureSkipVerify,
+		ServerName:         in.ServerName,
+		BaseDomain:         in.BaseDomain,
+		Rules:              make([]config.TunnelRule, 0, len(in.Rules)),
+	}
+	for _, r := range in.Rules {
+		cp.Rules = append(cp.Rules, r)
 	}
 	return &cp
+}
+
+// applyTunnelSnapshot safely merges or overwrites tunnel rules without ever panicking on empty snapshots,
+// keeping local Enabled/Token device-local and defaulting newly imported rules to Enabled=false.
+func applyTunnelSnapshot(dst *config.TunnelConfig, incoming config.TunnelConfig, overwrite bool) {
+	if dst == nil {
+		return
+	}
+	if incoming.ServerAddr != "" && (overwrite || dst.ServerAddr == "") {
+		dst.ServerAddr = incoming.ServerAddr
+		dst.UseTLS = incoming.UseTLS
+		dst.InsecureSkipVerify = incoming.InsecureSkipVerify
+		dst.ServerName = incoming.ServerName
+		dst.BaseDomain = incoming.BaseDomain
+	} else if incoming.BaseDomain != "" && dst.BaseDomain == "" {
+		dst.BaseDomain = incoming.BaseDomain
+	}
+
+	existingByID := make(map[string]config.TunnelRule, len(dst.Rules))
+	for _, r := range dst.Rules {
+		existingByID[r.ID] = r
+	}
+
+	if overwrite {
+		next := make([]config.TunnelRule, 0, len(incoming.Rules))
+		for _, nr := range incoming.Rules {
+			if prev, exists := existingByID[nr.ID]; exists {
+				// Preserve local enablement & non-loopback approval if destination did not change
+				if prev.LocalAddr == nr.LocalAddr {
+					nr.Enabled = prev.Enabled
+					nr.AllowNonLoopback = prev.AllowNonLoopback
+				} else {
+					nr.Enabled = false
+					nr.AllowNonLoopback = false
+				}
+			} else {
+				// Newly synced rule on another machine starts disabled until locally reviewed
+				nr.Enabled = false
+				nr.AllowNonLoopback = false
+			}
+			next = append(next, nr)
+		}
+		dst.Rules = next
+		return
+	}
+
+	// Merge mode: update matching rules, append new rules disabled by default
+	idxByID := make(map[string]int, len(dst.Rules))
+	for i, r := range dst.Rules {
+		idxByID[r.ID] = i
+	}
+	for _, nr := range incoming.Rules {
+		if idx, exists := idxByID[nr.ID]; exists {
+			prev := dst.Rules[idx]
+			if prev.LocalAddr == nr.LocalAddr {
+				nr.Enabled = prev.Enabled
+				nr.AllowNonLoopback = prev.AllowNonLoopback
+			} else {
+				nr.Enabled = false
+				nr.AllowNonLoopback = false
+			}
+			dst.Rules[idx] = nr
+		} else {
+			nr.Enabled = false
+			nr.AllowNonLoopback = false
+			idxByID[nr.ID] = len(dst.Rules)
+			dst.Rules = append(dst.Rules, nr)
+		}
+	}
 }
 
 func mergeTunnelConfig3Way(
@@ -962,6 +1024,8 @@ func mergeTunnelConfig3Way(
 			pick(r.ID)
 		}
 	}
+	out.Enabled = false
+	out.Token = ""
 	out.Rules = mergedRules
 	return &out
 }

@@ -23,6 +23,10 @@ const (
 	maxHTTPHeaderSniffBytes = 16 * 1024
 	relayAuthTimeout        = 10 * time.Second
 	relayOpenStreamTimeout  = 8 * time.Second
+	maxConcurrentHandshakes = 64
+	maxActiveSessions       = 128
+	maxGlobalRelayStreams   = 2048
+	maxTrackedNonces        = 16384
 )
 
 // RelayConfig configures a standalone or embedded ferry-relay server.
@@ -101,6 +105,10 @@ type RelayServer struct {
 	httpRoutes map[string]*relayHTTPRoute     // subdomain -> route
 	tcpByPort  map[int]*relayTCPRoute         // port -> route
 
+	handshakeSem chan struct{}
+	nonceMu      sync.Mutex
+	usedNonces   map[string]int64
+
 	activeStreams atomic.Int64
 	bytesIn       atomic.Int64
 	bytesOut      atomic.Int64
@@ -115,11 +123,13 @@ func NewRelayServer(cfg RelayConfig) (*RelayServer, error) {
 	}
 	cfg.BaseDomain = strings.Trim(strings.ToLower(strings.TrimSpace(cfg.BaseDomain)), ".")
 	return &RelayServer{
-		cfg:        cfg,
-		sessions:   make(map[string]*relayClientSession),
-		byDeviceID: make(map[string]*relayClientSession),
-		httpRoutes: make(map[string]*relayHTTPRoute),
-		tcpByPort:  make(map[int]*relayTCPRoute),
+		cfg:          cfg,
+		sessions:     make(map[string]*relayClientSession),
+		byDeviceID:   make(map[string]*relayClientSession),
+		httpRoutes:   make(map[string]*relayHTTPRoute),
+		tcpByPort:    make(map[int]*relayTCPRoute),
+		handshakeSem: make(chan struct{}, maxConcurrentHandshakes),
+		usedNonces:   make(map[string]int64),
 	}, nil
 }
 
@@ -271,8 +281,41 @@ func (r *RelayServer) acceptControlLoop(ln net.Listener) {
 		if err != nil {
 			return
 		}
-		go r.handleControlConn(conn)
+		select {
+		case r.handshakeSem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-r.handshakeSem }()
+				r.handleControlConn(c)
+			}(conn)
+		default:
+			_ = conn.Close()
+		}
 	}
+}
+
+func (r *RelayServer) checkAndConsumeNonce(deviceID, nonce string, now time.Time) bool {
+	key := strings.TrimSpace(deviceID) + "|" + strings.TrimSpace(nonce)
+	nowSec := now.Unix()
+	expireAt := nowSec + AuthClockSkewSecs + 30
+
+	r.nonceMu.Lock()
+	defer r.nonceMu.Unlock()
+	if len(r.usedNonces) >= maxTrackedNonces {
+		for k, exp := range r.usedNonces {
+			if exp <= nowSec {
+				delete(r.usedNonces, k)
+			}
+		}
+		if len(r.usedNonces) >= maxTrackedNonces {
+			// Still full after pruning expired entries: reject new handshakes safely rather than growing unboundedly.
+			return false
+		}
+	}
+	if exp, seen := r.usedNonces[key]; seen && exp > nowSec {
+		return false
+	}
+	r.usedNonces[key] = expireAt
+	return true
 }
 
 func (r *RelayServer) handleControlConn(conn net.Conn) {
@@ -296,11 +339,21 @@ func (r *RelayServer) handleControlConn(conn net.Conn) {
 		_ = conn.Close()
 		return
 	}
-	if err := VerifyAuth(r.cfg.Token, authReq, time.Now()); err != nil {
+	now := time.Now()
+	if err := VerifyAuth(r.cfg.Token, authReq, now); err != nil {
 		r.logf("[relay] auth rejected from %s (%s): %v", conn.RemoteAddr(), authReq.DeviceID, err)
 		_ = WriteFrame(conn, Frame{
 			Type:    FrameAuthResp,
 			Payload: marshalJSON(AuthResponse{OK: false, Error: err.Error()}),
+		})
+		_ = conn.Close()
+		return
+	}
+	if !r.checkAndConsumeNonce(authReq.DeviceID, authReq.Nonce, now) {
+		r.logf("[relay] replayed auth nonce rejected from %s (%s)", conn.RemoteAddr(), authReq.DeviceID)
+		_ = WriteFrame(conn, Frame{
+			Type:    FrameAuthResp,
+			Payload: marshalJSON(AuthResponse{OK: false, Error: "auth nonce already used (replay blocked)"}),
 		})
 		_ = conn.Close()
 		return
@@ -333,6 +386,15 @@ func (r *RelayServer) handleControlConn(conn net.Conn) {
 	r.mu.Lock()
 	if r.stopped {
 		r.mu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	if len(r.sessions) >= maxActiveSessions {
+		r.mu.Unlock()
+		_ = WriteFrame(conn, Frame{
+			Type:    FrameAuthResp,
+			Payload: marshalJSON(AuthResponse{OK: false, Error: "relay active session limit reached"}),
+		})
 		_ = conn.Close()
 		return
 	}
@@ -711,6 +773,9 @@ func (r *RelayServer) serveHTTP(w http.ResponseWriter, req *http.Request) {
 		ForceAttemptHTTP2:     false,
 		ResponseHeaderTimeout: 30 * time.Second,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			if r.activeStreams.Load() >= maxGlobalRelayStreams {
+				return nil, errors.New("relay global stream quota exceeded")
+			}
 			dialCtx, cancel := context.WithTimeout(ctx, relayOpenStreamTimeout)
 			defer cancel()
 			st, err := mux.OpenStream(dialCtx, OpenPayload{
@@ -755,6 +820,9 @@ func (r *RelayServer) bridgeTCPVisitor(visitor net.Conn, sess *relayClientSessio
 	if mux == nil || mux.IsClosed() {
 		return
 	}
+	if r.activeStreams.Load() >= maxGlobalRelayStreams {
+		return
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), relayOpenStreamTimeout)
 	stream, err := mux.OpenStream(ctx, open)
@@ -767,20 +835,27 @@ func (r *RelayServer) bridgeTCPVisitor(visitor net.Conn, sess *relayClientSessio
 	r.activeStreams.Add(1)
 	defer r.activeStreams.Add(-1)
 
+	const halfCloseDrainGrace = 5 * time.Second
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(stream, visitor)
+		n, err := io.Copy(stream, visitor)
 		r.bytesIn.Add(n)
 		_ = stream.CloseWrite()
+		if err != nil {
+			_ = stream.SetReadDeadline(time.Now().Add(halfCloseDrainGrace))
+		}
 	}()
 	go func() {
 		defer wg.Done()
-		n, _ := io.Copy(visitor, stream)
+		n, err := io.Copy(visitor, stream)
 		r.bytesOut.Add(n)
 		if tc, ok := visitor.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
+		}
+		if err != nil {
+			_ = visitor.SetReadDeadline(time.Now().Add(halfCloseDrainGrace))
 		}
 	}()
 	wg.Wait()

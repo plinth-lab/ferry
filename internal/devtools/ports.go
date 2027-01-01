@@ -196,6 +196,23 @@ func StopProcessOnPort(ctx context.Context, pid int, port int, force bool, opts 
 		}
 	}
 
+	// Capture live process identity (UID + start time) and re-verify immediately before signaling to close PID-reuse TOCTOU.
+	id1, ok1 := readProcessIdentity(pid)
+	if ok1 {
+		if opts.RunningAsRoot && (opts.AllowedUID <= 0 || id1.UID <= 0 || id1.UID != opts.AllowedUID) {
+			return *matched, fmt.Errorf("已拦截终止操作：进程属主校验未通过 (uid=%d)", id1.UID)
+		}
+		if matched.UID >= 0 && id1.UID >= 0 && id1.UID != matched.UID {
+			return *matched, fmt.Errorf("已拦截终止操作：进程 PID %d 属主发生变化，疑似 PID 复用", pid)
+		}
+	} else if opts.RunningAsRoot {
+		return *matched, fmt.Errorf("已拦截终止操作：无法确认 PID %d 的实时属主与启动时间", pid)
+	}
+
+	if id2, ok2 := readProcessIdentity(pid); ok1 && (!ok2 || id2.UID != id1.UID || (id1.StartTime != "" && id2.StartTime != id1.StartTime)) {
+		return *matched, fmt.Errorf("已拦截终止操作：PID %d 已退出或被新进程复用", pid)
+	}
+
 	if err := terminatePlatformProcess(pid, force); err != nil {
 		return *matched, err
 	}
@@ -274,17 +291,20 @@ func annotatePortSafety(item *ListeningPort, ferryPorts map[int]bool, opts ScanO
 		item.Protected = true
 		item.ProtectReason = "系统目录核心服务"
 	case opts.RunningAsRoot:
-		// Strict privilege isolation: when Ferry LaunchDaemon runs as root,
-		// NEVER kill UID 0 or processes belonging to another OS user.
-		if item.UID == 0 || strings.EqualFold(item.User, "root") || strings.HasPrefix(item.User, "_") {
+		// Strict privilege isolation (fail-closed): when Ferry LaunchDaemon runs as root,
+		// NEVER kill UID 0, another OS user, or any process when AllowedUID cannot be verified.
+		if opts.AllowedUID <= 0 {
+			item.Protected = true
+			item.ProtectReason = "无法确认当前桌面用户身份，已拒绝 root 权限下的进程终止"
+		} else if item.UID == 0 || strings.EqualFold(item.User, "root") || strings.HasPrefix(item.User, "_") {
 			item.Protected = true
 			item.ProtectReason = "系统/root 权限进程，禁止从面板直接终止"
-		} else if opts.AllowedUID > 0 && item.UID >= 0 && item.UID != opts.AllowedUID {
-			item.Protected = true
-			item.ProtectReason = "非当前桌面用户所属进程"
-		} else if opts.AllowedUID > 0 && item.UID < 0 {
+		} else if item.UID < 0 {
 			item.Protected = true
 			item.ProtectReason = "无法确认进程所属用户"
+		} else if item.UID != opts.AllowedUID {
+			item.Protected = true
+			item.ProtectReason = "非当前桌面用户所属进程"
 		}
 	}
 }

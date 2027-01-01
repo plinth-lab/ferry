@@ -94,3 +94,13 @@ func terminatePlatformProcess(pid int, force bool) error {
 	}
 	return nil
 }
+
+
+type processIdentity struct {
+	UID       int
+	StartTime string
+}
+
+func readProcessIdentity(_ int) (processIdentity, bool) {
+	return processIdentity{UID: -1}, false
+}

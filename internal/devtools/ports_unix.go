@@ -302,3 +302,38 @@ func terminatePlatformProcess(pid int, force bool) error {
 	}
 	return nil
 }
+
+
+type processIdentity struct {
+	UID       int
+	StartTime string
+}
+
+func readProcessIdentity(pid int) (processIdentity, bool) {
+	if pid <= 1 {
+		return processIdentity{UID: -1}, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-o", "uid=,lstart=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return processIdentity{UID: -1}, false
+	}
+	line := strings.TrimSpace(string(out))
+	if line == "" {
+		return processIdentity{UID: -1}, false
+	}
+	fields := strings.Fields(line)
+	if len(fields) == 0 {
+		return processIdentity{UID: -1}, false
+	}
+	uid, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return processIdentity{UID: -1}, false
+	}
+	start := ""
+	if len(fields) > 1 {
+		start = strings.Join(fields[1:], " ")
+	}
+	return processIdentity{UID: uid, StartTime: start}, true
+}

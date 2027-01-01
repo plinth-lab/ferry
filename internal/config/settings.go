@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 )
 
 const (
@@ -133,8 +134,9 @@ type TunnelRule struct {
 	LocalAddr  string `json:"local_addr"`            // e.g. "127.0.0.1:3000"
 	Subdomain  string `json:"subdomain,omitempty"`   // HTTP host prefix (e.g. "api")
 	RemotePort int    `json:"remote_port,omitempty"` // TCP relay port (0 = auto assign)
-	HostHeader string `json:"host_header,omitempty"` // optional HTTP Host header rewrite
-	UpdatedAt  int64  `json:"updated_at,omitempty"`
+	HostHeader       string `json:"host_header,omitempty"`        // optional HTTP Host header rewrite
+	AllowNonLoopback bool   `json:"allow_non_loopback,omitempty"` // explicit opt-in to forward non-loopback LAN targets
+	UpdatedAt        int64  `json:"updated_at,omitempty"`
 }
 
 // TunnelConfig holds reverse-tunnel client configuration (persisted & cloud-syncable).
@@ -170,6 +172,7 @@ type Settings struct {
 	TunStrictRoute   bool          `json:"tun_strict_route"`
 	TunExcludeRoutes []string      `json:"tun_exclude_routes"`
 	MitmEnabled      bool          `json:"mitm_enabled"`
+	MitmInsecureUpstream bool `json:"mitm_insecure_upstream,omitempty"`
 	MitmPort         int           `json:"mitm_port"`
 	MitmAllowLAN     bool          `json:"mitm_allow_lan"`
 	MitmDecryptMode  string        `json:"mitm_decrypt_mode,omitempty"` // "allowlist", "smart", "all"
@@ -208,9 +211,11 @@ type Settings struct {
 
 // Store manages atomic persistence of Settings and directory layout.
 type Store struct {
-	mu       sync.RWMutex
-	dataDir  string
-	settings Settings
+	mu          sync.RWMutex
+	dataDir     string
+	settings    Settings
+	lastModTime time.Time
+	lastSize    int64
 }
 
 // DefaultDataDir returns ~/.config/ferry across platforms.
@@ -333,6 +338,7 @@ func OpenStore(dataDir string) (*Store, error) {
 		if err := s.saveLocked(); err != nil {
 			return nil, err
 		}
+		s.recordDiskStatLocked()
 		return s, nil
 	}
 
@@ -340,6 +346,7 @@ func OpenStore(dataDir string) (*Store, error) {
 		return nil, fmt.Errorf("parse settings.json: %w", err)
 	}
 	s.normalizeLocked()
+	s.recordDiskStatLocked()
 	return s, nil
 }
 
@@ -556,10 +563,54 @@ func (s *Store) Get() Settings {
 	return cloneSettings(s.settings)
 }
 
-// Update atomically mutates and persists settings.
+// ReloadFromDisk reloads settings.json if another process sharing dataDir (e.g. iOS App + Extension) updated it.
+func (s *Store) ReloadFromDisk() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	unlock, _ := acquireFileLock(filepath.Join(s.dataDir, "settings.lock"))
+	defer unlock()
+	return s.reloadIfChangedLocked()
+}
+
+func (s *Store) recordDiskStatLocked() {
+	if fi, err := os.Stat(s.SettingsPath()); err == nil {
+		s.lastModTime = fi.ModTime()
+		s.lastSize = fi.Size()
+	}
+}
+
+func (s *Store) reloadIfChangedLocked() error {
+	fi, err := os.Stat(s.SettingsPath())
+	if err != nil {
+		return nil
+	}
+	if !s.lastModTime.IsZero() && fi.ModTime().Equal(s.lastModTime) && fi.Size() == s.lastSize {
+		return nil
+	}
+	raw, err := os.ReadFile(s.SettingsPath())
+	if err != nil {
+		return err
+	}
+	var disk Settings
+	if err := json.Unmarshal(raw, &disk); err != nil {
+		return err
+	}
+	s.settings = disk
+	s.normalizeLocked()
+	s.lastModTime = fi.ModTime()
+	s.lastSize = fi.Size()
+	return nil
+}
+
+// Update atomically mutates and persists settings with cross-process lock and unique temp file commit.
 func (s *Store) Update(fn func(*Settings) error) (Settings, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	unlock, _ := acquireFileLock(filepath.Join(s.dataDir, "settings.lock"))
+	defer unlock()
+
+	_ = s.reloadIfChangedLocked()
 
 	next := cloneSettings(s.settings)
 	if err := fn(&next); err != nil {
@@ -572,6 +623,7 @@ func (s *Store) Update(fn func(*Settings) error) (Settings, error) {
 		s.settings = prev
 		return cloneSettings(s.settings), err
 	}
+	s.recordDiskStatLocked()
 	return cloneSettings(s.settings), nil
 }
 
@@ -581,9 +633,31 @@ func (s *Store) saveLocked() error {
 		return fmt.Errorf("marshal settings: %w", err)
 	}
 	data = append(data, '\n')
-	tmp := s.SettingsPath() + ".tmp"
-	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+
+	f, err := os.CreateTemp(s.dataDir, "settings-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp settings: %w", err)
+	}
+	tmp := f.Name()
+	cleanup := func() {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+	}
+	if err := f.Chmod(0o600); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod temp settings: %w", err)
+	}
+	if _, err := f.Write(data); err != nil {
+		cleanup()
 		return fmt.Errorf("write temp settings: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync temp settings: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("close temp settings: %w", err)
 	}
 	if err := os.Rename(tmp, s.SettingsPath()); err != nil {
 		_ = os.Remove(tmp)

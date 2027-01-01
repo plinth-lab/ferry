@@ -170,14 +170,32 @@ type OpenAckPayload struct {
 	Error string `json:"error,omitempty"`
 }
 
-// SignAuth computes HMAC-SHA256(token, "FRT1|deviceID|timestamp|nonce").
-func SignAuth(token, deviceID string, ts int64, nonce string) string {
+// TunnelsDigest computes a canonical SHA-256 hex digest of requested TunnelSpecs so the
+// handshake HMAC authenticates the exact requested tunnel bindings against tampering.
+func TunnelsDigest(tunnels []TunnelSpec) string {
+	if len(tunnels) == 0 {
+		return "-"
+	}
+	h := sha256.New()
+	for _, t := range tunnels {
+		fmt.Fprintf(h, "%s|%s|%s|%d\n",
+			strings.TrimSpace(t.ID),
+			strings.ToLower(strings.TrimSpace(t.Protocol)),
+			strings.ToLower(strings.TrimSpace(t.Subdomain)),
+			t.RemotePort,
+		)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// SignAuth computes HMAC-SHA256(token, "FRT1|deviceID|timestamp|nonce|tunnelsDigest").
+func SignAuth(token, deviceID string, ts int64, nonce string, tunnels ...TunnelSpec) string {
 	mac := hmac.New(sha256.New, []byte(token))
-	mac.Write([]byte(fmt.Sprintf("%s|%s|%d|%s", ProtocolMagic, deviceID, ts, nonce)))
+	mac.Write([]byte(fmt.Sprintf("%s|%s|%d|%s|%s", ProtocolMagic, deviceID, ts, nonce, TunnelsDigest(tunnels))))
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// VerifyAuth validates timestamp skew and constant-time HMAC signature.
+// VerifyAuth validates timestamp skew and constant-time HMAC signature (covering tunnel specs).
 func VerifyAuth(token string, req AuthRequest, now time.Time) error {
 	if strings.TrimSpace(token) == "" {
 		return errors.New("relay token is not configured")
@@ -195,7 +213,7 @@ func VerifyAuth(token string, req AuthRequest, now time.Time) error {
 	if skew > AuthClockSkewSecs {
 		return fmt.Errorf("auth timestamp expired (skew=%ds)", skew)
 	}
-	expected := SignAuth(token, req.DeviceID, req.Timestamp, req.Nonce)
+	expected := SignAuth(token, req.DeviceID, req.Timestamp, req.Nonce, req.Tunnels...)
 	gotBytes, err := hex.DecodeString(strings.TrimSpace(req.Signature))
 	if err != nil {
 		return errors.New("invalid auth signature encoding")
@@ -247,6 +265,20 @@ func NormalizeLocalAddr(raw string) (string, error) {
 	return net.JoinHostPort(host, strconv.Itoa(p)), nil
 }
 
+// IsLoopbackLocalAddr returns true only when addr targets local loopback (127.0.0.0/8, ::1, localhost).
+func IsLoopbackLocalAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		return false
+	}
+	h := strings.ToLower(strings.Trim(strings.TrimSpace(host), "[]"))
+	if h == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
 // NormalizeSubdomain validates DNS-safe subdomain labels for HTTP tunnels.
 func NormalizeSubdomain(raw string) (string, error) {
 	s := strings.ToLower(strings.Trim(strings.TrimSpace(raw), "."))
@@ -287,6 +319,9 @@ func ValidateTunnelRule(r config.TunnelRule) (config.TunnelRule, error) {
 	addr, err := NormalizeLocalAddr(out.LocalAddr)
 	if err != nil {
 		return out, err
+	}
+	if !IsLoopbackLocalAddr(addr) && !out.AllowNonLoopback {
+		return out, fmt.Errorf("出于安全默认仅允许转发本机回环地址（127.0.0.1 / ::1 / localhost）；若确需转发 %s 请显式开启「允许非回环目标」", addr)
 	}
 	out.LocalAddr = addr
 	out.HostHeader = strings.TrimSpace(out.HostHeader)

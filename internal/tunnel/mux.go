@@ -9,14 +9,19 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
 const (
-	initialStreamWindow   = 256 * 1024 // 256 KiB per-stream credit window
-	windowUpdateThreshold = 64 * 1024  // send FrameWindow once 64 KiB consumed
+	initialStreamWindow   = 256 * 1024      // 256 KiB per-stream credit window
+	windowUpdateThreshold = 64 * 1024       // send FrameWindow once 64 KiB consumed
+	maxStreamRxBuffer     = 2 * 256 * 1024  // 512 KiB hard per-stream rx buffer ceiling
+	maxSessionRxBuffer    = 8 * 1024 * 1024 // 8 MiB aggregate rx buffer budget per session
+	maxStreamsPerSession  = 256             // hard concurrent stream cap per session
+	frameWriteTimeout     = 15 * time.Second
 )
 
 var (
@@ -31,10 +36,11 @@ type MuxSession struct {
 
 	writeMu sync.Mutex
 
-	streamsMu   sync.Mutex
-	streams     map[uint32]*MuxStream
-	openPending map[uint32]chan OpenAckPayload
-	nextID      atomic.Uint32
+	streamsMu      sync.Mutex
+	streams        map[uint32]*MuxStream
+	openPending    map[uint32]chan OpenAckPayload
+	nextID         atomic.Uint32
+	sessionRxBytes atomic.Int64
 
 	pingMu   sync.Mutex
 	pingSeq  atomic.Uint32
@@ -134,7 +140,9 @@ func (s *MuxSession) WriteFrame(f Frame) error {
 		return ErrSessionClosed
 	}
 	s.writeMu.Lock()
+	_ = s.conn.SetWriteDeadline(time.Now().Add(frameWriteTimeout))
 	err := WriteFrame(s.conn, f)
+	_ = s.conn.SetWriteDeadline(time.Time{})
 	s.writeMu.Unlock()
 	if err != nil {
 		_ = s.closeWithErr(err)
@@ -193,6 +201,10 @@ func (s *MuxSession) OpenStream(ctx context.Context, payload OpenPayload) (*MuxS
 	if s.IsClosed() {
 		s.streamsMu.Unlock()
 		return nil, ErrSessionClosed
+	}
+	if len(s.streams) >= maxStreamsPerSession {
+		s.streamsMu.Unlock()
+		return nil, fmt.Errorf("session stream quota exceeded (%d)", maxStreamsPerSession)
 	}
 	s.streams[id] = st
 	s.openPending[id] = ackCh
@@ -283,6 +295,24 @@ func (s *MuxSession) readLoop() {
 			}
 			st := newMuxStream(s, f.StreamID)
 			s.streamsMu.Lock()
+			if _, exists := s.streams[f.StreamID]; exists {
+				s.streamsMu.Unlock()
+				_ = s.WriteFrame(Frame{
+					Type:     FrameOpenAck,
+					StreamID: f.StreamID,
+					Payload:  marshalJSON(OpenAckPayload{OK: false, Error: "duplicate stream id"}),
+				})
+				continue
+			}
+			if len(s.streams) >= maxStreamsPerSession {
+				s.streamsMu.Unlock()
+				_ = s.WriteFrame(Frame{
+					Type:     FrameOpenAck,
+					StreamID: f.StreamID,
+					Payload:  marshalJSON(OpenAckPayload{OK: false, Error: "session stream quota exceeded"}),
+				})
+				continue
+			}
 			s.streams[f.StreamID] = st
 			s.streamsMu.Unlock()
 			if s.onOpen != nil {
@@ -307,7 +337,12 @@ func (s *MuxSession) readLoop() {
 			s.streamsMu.Unlock()
 		case FrameData:
 			if st := s.getStream(f.StreamID); st != nil {
-				st.pushData(f.Payload)
+				if !st.pushData(f.Payload) {
+					// Peer violated advertised receive window or aggregate buffer budget -> reset stream.
+					st.forceReset()
+					s.removeStream(f.StreamID)
+					_ = s.WriteFrame(Frame{Type: FrameReset, StreamID: f.StreamID})
+				}
 			}
 		case FrameWindow:
 			if len(f.Payload) >= 4 {
@@ -338,18 +373,22 @@ type MuxStream struct {
 	sess *MuxSession
 	id   uint32
 
-	rxMu      sync.Mutex
-	rxCond    *sync.Cond
-	rxBuf     bytes.Buffer
-	rxEOF     bool
-	rxReset   bool
-	rxUnacked int
+	rxMu         sync.Mutex
+	rxCond       *sync.Cond
+	rxBuf        bytes.Buffer
+	rxEOF        bool
+	rxReset      bool
+	rxUnacked    int
+	readDeadline time.Time
+	readTimer    *time.Timer
 
-	txMu     sync.Mutex
-	txCond   *sync.Cond
-	txWin    int
-	txClosed bool
-	txReset  bool
+	txMu          sync.Mutex
+	txCond        *sync.Cond
+	txWin         int
+	txClosed      bool
+	txReset       bool
+	writeDeadline time.Time
+	writeTimer    *time.Timer
 
 	closeWriteOnce sync.Once
 	closeOnce      sync.Once
@@ -368,13 +407,28 @@ func newMuxStream(sess *MuxSession, id uint32) *MuxStream {
 
 func (st *MuxStream) ID() uint32 { return st.id }
 
-func (st *MuxStream) pushData(data []byte) {
-	st.rxMu.Lock()
-	if !st.rxReset && !st.rxEOF && len(data) > 0 {
-		_, _ = st.rxBuf.Write(data)
+func (st *MuxStream) pushData(data []byte) bool {
+	if len(data) == 0 {
+		return true
 	}
+	st.rxMu.Lock()
+	if st.rxReset || st.rxEOF {
+		st.rxMu.Unlock()
+		return true
+	}
+	if st.rxBuf.Len()+len(data) > maxStreamRxBuffer {
+		st.rxMu.Unlock()
+		return false
+	}
+	if st.sess.sessionRxBytes.Add(int64(len(data))) > maxSessionRxBuffer {
+		st.sess.sessionRxBytes.Add(-int64(len(data)))
+		st.rxMu.Unlock()
+		return false
+	}
+	_, _ = st.rxBuf.Write(data)
 	st.rxCond.Signal()
 	st.rxMu.Unlock()
+	return true
 }
 
 func (st *MuxStream) markRemoteEOF() {
@@ -395,12 +449,24 @@ func (st *MuxStream) addSendWindow(delta int) {
 func (st *MuxStream) forceReset() {
 	st.rxMu.Lock()
 	st.rxReset = true
+	if dropped := st.rxBuf.Len(); dropped > 0 {
+		st.rxBuf.Reset()
+		st.sess.sessionRxBytes.Add(-int64(dropped))
+	}
+	if st.readTimer != nil {
+		st.readTimer.Stop()
+		st.readTimer = nil
+	}
 	st.rxCond.Broadcast()
 	st.rxMu.Unlock()
 
 	st.txMu.Lock()
 	st.txReset = true
 	st.txClosed = true
+	if st.writeTimer != nil {
+		st.writeTimer.Stop()
+		st.writeTimer = nil
+	}
 	st.txCond.Broadcast()
 	st.txMu.Unlock()
 }
@@ -423,6 +489,10 @@ func (st *MuxStream) Read(p []byte) (int, error) {
 	}
 	st.rxMu.Lock()
 	for st.rxBuf.Len() == 0 && !st.rxEOF && !st.rxReset {
+		if !st.readDeadline.IsZero() && !time.Now().Before(st.readDeadline) {
+			st.rxMu.Unlock()
+			return 0, os.ErrDeadlineExceeded
+		}
 		st.rxCond.Wait()
 	}
 	if st.rxBuf.Len() == 0 {
@@ -434,6 +504,9 @@ func (st *MuxStream) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	n, _ := st.rxBuf.Read(p)
+	if n > 0 {
+		st.sess.sessionRxBytes.Add(-int64(n))
+	}
 	st.rxUnacked += n
 	var ackDelta int
 	if !st.rxEOF && !st.rxReset && (st.rxUnacked >= windowUpdateThreshold || (st.rxBuf.Len() == 0 && st.rxUnacked > 0)) {
@@ -455,11 +528,19 @@ func (st *MuxStream) Write(p []byte) (int, error) {
 	for len(p) > 0 {
 		st.txMu.Lock()
 		for st.txWin <= 0 && !st.txClosed && !st.txReset {
+			if !st.writeDeadline.IsZero() && !time.Now().Before(st.writeDeadline) {
+				st.txMu.Unlock()
+				return total, os.ErrDeadlineExceeded
+			}
 			st.txCond.Wait()
 		}
 		if st.txClosed || st.txReset {
 			st.txMu.Unlock()
 			return total, ErrStreamReset
+		}
+		if !st.writeDeadline.IsZero() && !time.Now().Before(st.writeDeadline) {
+			st.txMu.Unlock()
+			return total, os.ErrDeadlineExceeded
 		}
 		chunk := len(p)
 		if chunk > MaxDataChunkSize {
@@ -489,6 +570,10 @@ func (st *MuxStream) CloseWrite() error {
 		st.txMu.Lock()
 		alreadyReset := st.txReset
 		st.txClosed = true
+		if st.writeTimer != nil {
+			st.writeTimer.Stop()
+			st.writeTimer = nil
+		}
 		st.txCond.Broadcast()
 		st.txMu.Unlock()
 		if !alreadyReset && !st.sess.IsClosed() {
@@ -505,6 +590,14 @@ func (st *MuxStream) Close() error {
 		st.rxMu.Lock()
 		needReset := !st.rxEOF && !st.rxReset
 		st.rxReset = true
+		if dropped := st.rxBuf.Len(); dropped > 0 {
+			st.rxBuf.Reset()
+			st.sess.sessionRxBytes.Add(-int64(dropped))
+		}
+		if st.readTimer != nil {
+			st.readTimer.Stop()
+			st.readTimer = nil
+		}
 		st.rxCond.Broadcast()
 		st.rxMu.Unlock()
 		if needReset && !st.sess.IsClosed() {
@@ -546,6 +639,54 @@ func (st *MuxStream) RemoteAddr() net.Addr {
 	return muxAddr(fmt.Sprintf("stream-%d", st.id))
 }
 
-func (st *MuxStream) SetDeadline(_ time.Time) error      { return nil }
-func (st *MuxStream) SetReadDeadline(_ time.Time) error  { return nil }
-func (st *MuxStream) SetWriteDeadline(_ time.Time) error { return nil }
+func (st *MuxStream) SetDeadline(t time.Time) error {
+	_ = st.SetReadDeadline(t)
+	_ = st.SetWriteDeadline(t)
+	return nil
+}
+
+func (st *MuxStream) SetReadDeadline(t time.Time) error {
+	st.rxMu.Lock()
+	st.readDeadline = t
+	if st.readTimer != nil {
+		st.readTimer.Stop()
+		st.readTimer = nil
+	}
+	if !t.IsZero() {
+		d := time.Until(t)
+		if d <= 0 {
+			st.rxCond.Broadcast()
+		} else {
+			st.readTimer = time.AfterFunc(d, func() {
+				st.rxMu.Lock()
+				st.rxCond.Broadcast()
+				st.rxMu.Unlock()
+			})
+		}
+	}
+	st.rxMu.Unlock()
+	return nil
+}
+
+func (st *MuxStream) SetWriteDeadline(t time.Time) error {
+	st.txMu.Lock()
+	st.writeDeadline = t
+	if st.writeTimer != nil {
+		st.writeTimer.Stop()
+		st.writeTimer = nil
+	}
+	if !t.IsZero() {
+		d := time.Until(t)
+		if d <= 0 {
+			st.txCond.Broadcast()
+		} else {
+			st.writeTimer = time.AfterFunc(d, func() {
+				st.txMu.Lock()
+				st.txCond.Broadcast()
+				st.txMu.Unlock()
+			})
+		}
+	}
+	st.txMu.Unlock()
+	return nil
+}

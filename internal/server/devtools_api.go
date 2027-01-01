@@ -68,19 +68,23 @@ func (s *Server) buildHostsPayload(st config.Settings) map[string]any {
 	}
 }
 
-// rollbackHostsAndReload attempts engine.Reload(); if reload fails, rolls back settings to prev so proxy never breaks.
+// applyHostsReloadOrRollback attempts engine.Reload(); if reload fails, rolls back settings to prev and reports any rollback failure honestly.
+// Caller MUST hold s.hostsMu.
 func (s *Server) applyHostsReloadOrRollback(prev config.Settings) error {
 	if s.engine == nil {
 		return nil
 	}
 	if err := s.engine.Reload(); err != nil {
-		_, _ = s.store.Update(func(cfg *config.Settings) error {
+		_, rbSaveErr := s.store.Update(func(cfg *config.Settings) error {
 			cfg.HostsEnabled = prev.HostsEnabled
 			cfg.Hosts = prev.Hosts
 			cfg.HostsProfiles = prev.HostsProfiles
 			return nil
 		})
-		_ = s.engine.Reload()
+		rbReloadErr := s.engine.Reload()
+		if rbSaveErr != nil || rbReloadErr != nil {
+			return fmt.Errorf("应用 Hosts 热重载失败 (%w)，且自动回滚异常 (save=%v, reload=%v)", err, rbSaveErr, rbReloadErr)
+		}
 		return fmt.Errorf("应用 Hosts 热重载失败（已自动回滚以保障代理稳定）: %w", err)
 	}
 	return nil
@@ -95,6 +99,8 @@ func (s *Server) handleDevToolsHosts(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDevToolsHostsToggle(w http.ResponseWriter, r *http.Request) {
+	s.hostsMu.Lock()
+	defer s.hostsMu.Unlock()
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 		return
@@ -126,6 +132,8 @@ func (s *Server) handleDevToolsHostsToggle(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleDevToolsHostsProfiles(w http.ResponseWriter, r *http.Request) {
+	s.hostsMu.Lock()
+	defer s.hostsMu.Unlock()
 	if r.Method == http.MethodGet {
 		writeJSON(w, http.StatusOK, s.buildHostsPayload(s.store.Get()))
 		return
@@ -233,6 +241,8 @@ func (s *Server) handleDevToolsHostsProfiles(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleDevToolsHostsProfileAction(w http.ResponseWriter, r *http.Request) {
+	s.hostsMu.Lock()
+	defer s.hostsMu.Unlock()
 	rest := strings.TrimPrefix(r.URL.Path, "/api/devtools/hosts/profiles/")
 	parts := strings.Split(strings.Trim(rest, "/"), "/")
 	if len(parts) == 0 || parts[0] == "" {

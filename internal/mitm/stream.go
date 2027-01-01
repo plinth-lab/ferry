@@ -2,6 +2,7 @@ package mitm
 
 import (
 	"bytes"
+	"errors"
 	"compress/gzip"
 	"fmt"
 	"io"
@@ -281,27 +282,32 @@ func formatBodyForStoreWithSize(b []byte, totalSize int64, truncated bool) strin
 
 // copyWithFlush streams src to an http.ResponseWriter with immediate Flush() per chunk
 // so SSE / chunked streams never stall inside net/http response buffers.
-func copyWithFlush(w http.ResponseWriter, src io.Reader) {
+// Returns non-nil error if src terminates unexpectedly (non-EOF) so caller can abort the stream
+// instead of letting net/http emit a deceptive terminating chunk.
+func copyWithFlush(w http.ResponseWriter, src io.Reader) error {
 	flusher, hasFlusher := w.(http.Flusher)
 	if hasFlusher {
 		flusher.Flush()
 	}
 	if src == nil {
-		return
+		return nil
 	}
 	buf := make([]byte, streamCopyBufSize)
 	for {
 		n, rerr := src.Read(buf)
 		if n > 0 {
 			if _, werr := w.Write(buf[:n]); werr != nil {
-				return
+				return nil
 			}
 			if hasFlusher {
 				flusher.Flush()
 			}
 		}
 		if rerr != nil {
-			return
+			if errors.Is(rerr, io.EOF) {
+				return nil
+			}
+			return rerr
 		}
 	}
 }

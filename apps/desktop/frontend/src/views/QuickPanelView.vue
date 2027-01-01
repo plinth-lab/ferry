@@ -514,7 +514,7 @@ function triggerRetryExpandTap() {
 
 function triggerSyncExpandRules() {
   postNative({ action: 'syncExpandRules' })
-  showToast(`已同步 ${displayExpandRuleCount.value} 条触发词`)
+  showToast('正在同步触发词规则...')
 }
 
 function closeMenus() {
@@ -1077,7 +1077,7 @@ onMounted(() => {
     if (typeof tapActive === 'boolean') {
       expandTapActive.value = tapActive
     } else {
-      expandTapActive.value = !!trusted
+      expandTapActive.value = false
     }
     if (typeof ruleCount === 'number' && Number.isFinite(ruleCount)) {
       expandRuleCount.value = Math.max(0, Math.floor(ruleCount))

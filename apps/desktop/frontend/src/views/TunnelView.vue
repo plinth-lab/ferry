@@ -33,6 +33,7 @@ interface TunnelRuleStatus {
   subdomain?: string
   remote_port?: number
   host_header?: string
+  allow_non_loopback?: boolean
   updated_at?: number
   status: 'disabled' | 'connecting' | 'active' | 'error'
   public_url?: string
@@ -78,7 +79,7 @@ const configInitialized = ref(false)
 const cfgDraft = ref({
   server_addr: '',
   token: '',
-  use_tls: false,
+  use_tls: true,
   insecure_skip_verify: false,
   server_name: '',
   base_domain: '',
@@ -98,6 +99,7 @@ const ruleDraft = ref<{
   subdomain: string
   remote_port: number
   host_header: string
+  allow_non_loopback: boolean
 }>({
   id: '',
   name: '',
@@ -107,6 +109,7 @@ const ruleDraft = ref<{
   subdomain: '',
   remote_port: 0,
   host_header: '',
+  allow_non_loopback: false,
 })
 
 const deleteTarget = ref<TunnelRuleStatus | null>(null)
@@ -132,14 +135,15 @@ const activeRuleCount = computed(() =>
 
 const relayDeployCmd = computed(() => {
   const domain = cfgDraft.value.base_domain.trim() || st.value?.base_domain || 'tunnel.local'
-  return `ferry-relay --control :19443 --http :18080 --domain ${domain} --token <YOUR_SECRET_TOKEN>`
+  const tlsPart = cfgDraft.value.use_tls ? ' --tls-cert cert.pem --tls-key key.pem' : ''
+  return `ferry-relay --control :19443 --http :18080 --domain ${domain}${tlsPart} --token <YOUR_SECRET_TOKEN>`
 })
 
 function syncDraftFromStatus(data: TunnelStatus) {
   cfgDraft.value = {
     server_addr: data.server_addr || '',
     token: '',
-    use_tls: !!data.use_tls,
+    use_tls: data.server_addr ? !!data.use_tls : true,
     insecure_skip_verify: !!data.insecure_skip_verify,
     server_name: data.server_name || '',
     base_domain: data.base_domain || '',
@@ -270,6 +274,7 @@ function openCreateRule() {
     subdomain: '',
     remote_port: 0,
     host_header: '',
+    allow_non_loopback: false,
   }
   ruleModalOpen.value = true
 }
@@ -285,6 +290,7 @@ function openEditRule(r: TunnelRuleStatus) {
     subdomain: r.subdomain || '',
     remote_port: r.remote_port || 0,
     host_header: r.host_header || '',
+    allow_non_loopback: !!r.allow_non_loopback,
   }
   ruleModalOpen.value = true
 }
@@ -304,6 +310,7 @@ async function saveRule() {
         subdomain: ruleDraft.value.protocol === 'http' ? ruleDraft.value.subdomain.trim() : '',
         remote_port: ruleDraft.value.protocol === 'tcp' ? (ruleDraft.value.remote_port || 0) : 0,
         host_header: ruleDraft.value.protocol === 'http' ? ruleDraft.value.host_header.trim() : '',
+        allow_non_loopback: ruleDraft.value.allow_non_loopback,
       }),
     })
     st.value = res.status
@@ -494,6 +501,7 @@ onUnmounted(() => {
               <NSwitch v-model:value="cfgDraft.insecure_skip_verify" size="small" />
               <span class="muted" style="font-size: 12px">跳过自签名校验</span>
             </div>
+            <NTag v-else size="tiny" :bordered="false" type="warning">明文仅限可信内网</NTag>
           </div>
         </div>
       </div>
@@ -623,10 +631,16 @@ onUnmounted(() => {
           </div>
         </template>
 
-        <div class="row-gap" style="justify-content: space-between; margin-top: 4px">
-          <div class="row-gap">
-            <NSwitch v-model:value="ruleDraft.enabled" size="small" />
-            <span class="muted" style="font-size: 12px">立即启用</span>
+        <div class="row-gap" style="justify-content: space-between; margin-top: 4px; flex-wrap: wrap">
+          <div class="row-gap" style="gap: 12px">
+            <div class="row-gap">
+              <NSwitch v-model:value="ruleDraft.enabled" size="small" />
+              <span class="muted" style="font-size: 12px">立即启用</span>
+            </div>
+            <div class="row-gap">
+              <NSwitch v-model:value="ruleDraft.allow_non_loopback" size="small" />
+              <span class="muted" style="font-size: 12px">允许非回环目标</span>
+            </div>
           </div>
           <div class="row-gap">
             <NButton size="small" quaternary :disabled="savingRule" @click="ruleModalOpen = false">取消</NButton>

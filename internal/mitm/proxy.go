@@ -6,6 +6,7 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -65,9 +66,10 @@ type Manager struct {
 	directUpstream   bool
 	lastError        string
 
-	transportMu  sync.Mutex
-	transportKey string
-	upstreamTr   *http.Transport
+	transportMu     sync.Mutex
+	transportKey    string
+	upstreamTr      *http.Transport
+	upstreamRootCAs *x509.CertPool
 
 	tunnelsMu      sync.Mutex
 	tunnels        map[string]map[*activeTunnel]struct{}
@@ -261,18 +263,38 @@ func (m *Manager) upstreamProxyAddr() string {
 	return fmt.Sprintf("127.0.0.1:%d", st.MixedPort)
 }
 
-func (m *Manager) getUpstreamTransport() *http.Transport {
-	up := m.upstreamProxyAddr()
+// SetUpstreamRootCAs configures an explicit RootCAs pool for upstream TLS verification
+// (e.g. enterprise CAs or self-signed test backends) while keeping certificate verification enabled.
+func (m *Manager) SetUpstreamRootCAs(pool *x509.CertPool) {
 	m.transportMu.Lock()
 	defer m.transportMu.Unlock()
-	if m.upstreamTr != nil && m.transportKey == up {
+	m.upstreamRootCAs = pool
+	if m.upstreamTr != nil {
+		m.upstreamTr.CloseIdleConnections()
+		m.upstreamTr = nil
+		m.transportKey = ""
+	}
+}
+
+func (m *Manager) getUpstreamTransport() *http.Transport {
+	up := m.upstreamProxyAddr()
+	insecure := m.store.Get().MitmInsecureUpstream
+	key := fmt.Sprintf("%s|insecure=%v", up, insecure)
+
+	m.transportMu.Lock()
+	defer m.transportMu.Unlock()
+	if m.upstreamTr != nil && m.transportKey == key {
 		return m.upstreamTr
 	}
 	if m.upstreamTr != nil {
 		m.upstreamTr.CloseIdleConnections()
 	}
 	tr := &http.Transport{
-		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			InsecureSkipVerify: insecure,
+			RootCAs:            m.upstreamRootCAs,
+		},
 		ForceAttemptHTTP2:     false,
 		DisableCompression:    true,
 		MaxIdleConns:          64,
@@ -285,7 +307,7 @@ func (m *Manager) getUpstreamTransport() *http.Transport {
 		tr.Proxy = http.ProxyURL(proxyURL)
 	}
 	m.upstreamTr = tr
-	m.transportKey = up
+	m.transportKey = key
 	return tr
 }
 
@@ -563,9 +585,13 @@ func (m *Manager) serveProxyHTTP(w http.ResponseWriter, r *http.Request) {
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
 	if streamMode {
-		copyWithFlush(w, resp.Body)
+		if err := copyWithFlush(w, resp.Body); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 	} else {
-		_, _ = io.Copy(w, resp.Body)
+		if _, err := io.Copy(w, resp.Body); err != nil {
+			panic(http.ErrAbortHandler)
+		}
 	}
 }
 
@@ -1002,7 +1028,16 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 		var reqBodyBytes []byte
 		var reqExceeded bool
 		if hasReqBody {
-			reqBodyBytes, reqExceeded, _ = readUpTo(req.Body, maxProcessBodyBytes)
+			var reqReadErr error
+			reqBodyBytes, reqExceeded, reqReadErr = readUpTo(req.Body, maxProcessBodyBytes)
+			if reqReadErr != nil {
+				_ = req.Body.Close()
+				rec.StatusCode = 400
+				rec.Error = "读取请求体中断: " + reqReadErr.Error()
+				rec.DurationMs = time.Since(started).Milliseconds()
+				m.flows.Save(rec)
+				return nil, false, fmt.Errorf("read request body: %w", reqReadErr)
+			}
 			if !reqExceeded {
 				_ = req.Body.Close()
 			}
@@ -1202,7 +1237,15 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 
 	// Body-mutating rule (ReplaceFind or response breakpoint) on non-streaming <=4 MiB candidate:
 	// probe up to maxProcessBodyBytes; if actual payload overflows 4 MiB, seamlessly stitch & stream with zero truncation.
-	rawRespBytes, respExceeded, _ := readUpTo(upResp.Body, maxProcessBodyBytes)
+	rawRespBytes, respExceeded, respReadErr := readUpTo(upResp.Body, maxProcessBodyBytes)
+	if respReadErr != nil {
+		_ = upResp.Body.Close()
+		rec.StatusCode = 502
+		rec.Error = "上游响应体读取中断: " + respReadErr.Error()
+		rec.DurationMs = time.Since(started).Milliseconds()
+		m.flows.Save(rec)
+		return nil, false, fmt.Errorf("read upstream response body: %w", respReadErr)
+	}
 	if respExceeded {
 		m.applyRespHeaderRewrites(rec, upResp, rewriteRules)
 		stitched := &multiReadCloser{
@@ -1537,6 +1580,9 @@ func (m *Manager) Replay(ctx context.Context, flowID string) (int, error) {
 		return 0, fmt.Errorf("该记录缺少请求 URL")
 	}
 
+	if rec.ReqTruncated || strings.HasPrefix(rec.ReqBody, "<binary payload:") {
+		return 0, fmt.Errorf("该请求的 Body 为二进制或已被截断预览，为避免发送残缺数据已禁止直接重放")
+	}
 	st := m.store.Get()
 	var bodyReader io.Reader
 	if rec.ReqBody != "" {
@@ -1554,10 +1600,27 @@ func (m *Manager) Replay(ctx context.Context, flowID string) (int, error) {
 		req.Header.Set(k, v)
 	}
 
-	tr := &http.Transport{
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	rootPool, _ := x509.SystemCertPool()
+	if rootPool == nil {
+		rootPool = x509.NewCertPool()
 	}
-	if m.Status().Running && st.MitmPort > 0 {
+	useOwnMitm := m.Status().Running && st.MitmPort > 0
+	if useOwnMitm && m.ca != nil {
+		rootPool.AppendCertsFromPEM(m.ca.CertPEM())
+	}
+	m.transportMu.Lock()
+	if m.upstreamRootCAs != nil && !useOwnMitm {
+		rootPool = m.upstreamRootCAs
+	}
+	m.transportMu.Unlock()
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{
+			MinVersion:         tls.VersionTLS12,
+			RootCAs:            rootPool,
+			InsecureSkipVerify: st.MitmInsecureUpstream,
+		},
+	}
+	if useOwnMitm {
 		proxyURL := &url.URL{Scheme: "http", Host: fmt.Sprintf("127.0.0.1:%d", st.MitmPort)}
 		tr.Proxy = http.ProxyURL(proxyURL)
 	} else if st.MixedPort > 0 {

@@ -12,6 +12,7 @@ import "C"
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -101,23 +102,42 @@ func ferryQuickBumpItem(itemIDStr *C.char) {
 
 //export ferryQuickRefreshExpandRules
 func ferryQuickRefreshExpandRules() {
-	go SyncExpandRules()
+	go func() {
+		cnt, err := syncExpandRulesInternal()
+		if err != nil {
+			cs := C.CString(err.Error())
+			defer C.free(unsafe.Pointer(cs))
+			C.ferryQuickNotifySyncResult(0, 0, cs)
+			return
+		}
+		C.ferryQuickNotifySyncResult(1, C.int(cnt), nil)
+	}()
 }
 
 // SyncExpandRules fetches pinned snippets with trigger keywords from daemon and updates the native CGEventTap matcher.
 func SyncExpandRules() {
+	_, _ = syncExpandRulesInternal()
+}
+
+func syncExpandRulesInternal() (int, error) {
 	baseURLMu.RLock()
 	base := daemonBase
 	baseURLMu.RUnlock()
 
 	resp, err := fastClient.Get(base + "/api/connect/quick/state")
 	if err != nil || resp == nil {
-		return
+		if err == nil {
+			err = fmt.Errorf("无法连接本地守护进程")
+		}
+		return 0, err
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	_ = resp.Body.Close()
-	if err != nil || resp.StatusCode != http.StatusOK {
-		return
+	if err != nil {
+		return 0, err
+	}
+	if resp.StatusCode != http.StatusOK {
+		return 0, fmt.Errorf("守护进程返回 HTTP %d", resp.StatusCode)
 	}
 
 	var snap struct {
@@ -127,7 +147,7 @@ func SyncExpandRules() {
 		} `json:"pinned"`
 	}
 	if err := json.Unmarshal(body, &snap); err != nil {
-		return
+		return 0, err
 	}
 
 	seen := make(map[string]struct{}, len(snap.Pinned))
@@ -158,7 +178,7 @@ func SyncExpandRules() {
 
 	rawRules, err := json.Marshal(rules)
 	if err != nil {
-		return
+		return 0, err
 	}
 	nextJSON := string(rawRules)
 
@@ -169,13 +189,12 @@ func SyncExpandRules() {
 	}
 	expandRulesMu.Unlock()
 
-	if unchanged {
-		return
+	if !unchanged {
+		cs := C.CString(nextJSON)
+		defer C.free(unsafe.Pointer(cs))
+		C.ferryQuickSetExpandRules(cs)
 	}
-
-	cs := C.CString(nextJSON)
-	defer C.free(unsafe.Pointer(cs))
-	C.ferryQuickSetExpandRules(cs)
+	return len(rules), nil
 }
 
 func Start(daemonURL string) {
