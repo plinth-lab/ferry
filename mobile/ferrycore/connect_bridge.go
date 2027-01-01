@@ -358,3 +358,112 @@ func ConnectDeleteGroup(id string) error {
 	}
 	return cm.DeleteGroup(id)
 }
+
+
+// ConnectQuickStateJSON returns Pinboards, pinned clips, and local quick history as JSON.
+func ConnectQuickStateJSON() string {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return `{"boards":[],"history":[],"pinned":[],"source_apps":[]}`
+	}
+	raw, _ := json.Marshal(cm.QuickPanelState())
+	return string(raw)
+}
+
+// ConnectQuickImagePath resolves a local cached pinned image ID to an absolute file path on Android disk.
+func ConnectQuickImagePath(imageID string) string {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return ""
+	}
+	return cm.QuickImagePath(imageID)
+}
+
+// ConnectQuickCreateBoard creates a new colored Pinboard (8 Paste colors).
+func ConnectQuickCreateBoard(name, color string) (string, error) {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return "", err
+	}
+	b, err := cm.CreatePinboard(name, color)
+	if err != nil {
+		return "", err
+	}
+	raw, _ := json.Marshal(b)
+	return string(raw), nil
+}
+
+// ConnectQuickUpdateBoard renames or recolors an existing Pinboard.
+func ConnectQuickUpdateBoard(id, name, color string) (string, error) {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return "", err
+	}
+	var nPtr, cPtr *string
+	if n := strings.TrimSpace(name); n != "" {
+		nPtr = &n
+	}
+	if c := strings.TrimSpace(color); c != "" {
+		cPtr = &c
+	}
+	b, err := cm.UpdatePinboard(id, nPtr, cPtr, nil)
+	if err != nil {
+		return "", err
+	}
+	raw, _ := json.Marshal(b)
+	return string(raw), nil
+}
+
+// ConnectQuickDeleteBoard removes a Pinboard and its pinned clips.
+func ConnectQuickDeleteBoard(id string) error {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return err
+	}
+	return cm.DeletePinboard(id)
+}
+
+// ConnectQuickAddSnippet adds a text/link snippet directly into a Pinboard on Android.
+func ConnectQuickAddSnippet(boardID, title, text string) (string, error) {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return "", err
+	}
+	st := cm.Status()
+	item, err := cm.IngestQuickClip(connect.IngestQuickClipReq{
+		Title:        strings.TrimSpace(title),
+		Text:         text,
+		PinboardID:   strings.TrimSpace(boardID),
+		SourceDevice: st.DeviceName,
+	})
+	if err != nil {
+		return "", err
+	}
+	raw, _ := json.Marshal(item)
+	return string(raw), nil
+}
+
+// ConnectQuickUpdateItem updates a pinned clip's title and text.
+func ConnectQuickUpdateItem(id, title, text string) (string, error) {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return "", err
+	}
+	t := title
+	body := text
+	item, err := cm.UpdateQuickClip(id, &t, &body, nil)
+	if err != nil {
+		return "", err
+	}
+	raw, _ := json.Marshal(item)
+	return string(raw), nil
+}
+
+// ConnectQuickDeleteItem deletes a clip from Pinboards or history.
+func ConnectQuickDeleteItem(id string) error {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return err
+	}
+	return cm.DeleteQuickClip(id)
+}
