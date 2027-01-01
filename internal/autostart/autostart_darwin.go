@@ -11,10 +11,12 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"syscall"
 )
 
 const (
 	launchLabel      = "com.ferry.daemon"
+	appLaunchLabel   = "com.ferry.app"
 	systemDaemonPath = "/Library/LaunchDaemons/com.ferry.daemon.plist"
 )
 
@@ -24,6 +26,35 @@ func plistPath() (string, error) {
 		return "", err
 	}
 	return filepath.Join(home, "Library", "LaunchAgents", launchLabel+".plist"), nil
+}
+
+func desktopAppPlistPathForHome(home string) string {
+	return filepath.Join(home, "Library", "LaunchAgents", appLaunchLabel+".plist")
+}
+
+func desktopAppBinaryForHome(home string) string {
+	candidates := []string{
+		"/Applications/Ferry.app/Contents/MacOS/Ferry",
+		filepath.Join(home, "Applications", "Ferry.app", "Contents", "MacOS", "Ferry"),
+	}
+	for _, p := range candidates {
+		if st, err := os.Stat(p); err == nil && !st.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+func resolveHomeOwner(home string) (uid int, gid int, ok bool) {
+	info, err := os.Stat(home)
+	if err != nil {
+		return 0, 0, false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return 0, 0, false
+	}
+	return int(st.Uid), int(st.Gid), true
 }
 
 func escapeXML(s string) string {
@@ -76,10 +107,86 @@ func buildPlist(execPath, dataDir, homeDir string) string {
 `, launchLabel, escapeXML(execPath), escapeXML(dataDir), escapeXML(homeDir), escapeXML(logPath), escapeXML(logPath))
 }
 
-// Enable installs a user-level macOS LaunchAgent (zero root / zero sudo).
+func buildDesktopAppPlist(appBinary string) string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>%s</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>%s</string>
+		<string>--hidden</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>LimitLoadToSessionType</key>
+	<string>Aqua</string>
+</dict>
+</plist>
+`, appLaunchLabel, escapeXML(appBinary))
+}
+
+// ensureDesktopAppAgent writes ~/Library/LaunchAgents/com.ferry.app.plist when Ferry.app is installed
+// so the menu bar tray, QuickPanel hotkey, and global text expander start silently on macOS login.
+func ensureDesktopAppAgent(homeDir string) error {
+	if homeDir == "" {
+		return nil
+	}
+	appBin := desktopAppBinaryForHome(homeDir)
+	if appBin == "" {
+		return nil
+	}
+	p := desktopAppPlistPathForHome(homeDir)
+	dir := filepath.Dir(p)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return fmt.Errorf("create LaunchAgents dir: %w", err)
+	}
+	content := buildDesktopAppPlist(appBin)
+	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("write desktop LaunchAgent plist: %w", err)
+	}
+	if os.Geteuid() == 0 {
+		if uid, gid, ok := resolveHomeOwner(homeDir); ok {
+			_ = os.Chown(dir, uid, gid)
+			_ = os.Chown(p, uid, gid)
+		}
+	}
+	return nil
+}
+
+func removeDesktopAppAgent(homeDir string) {
+	if homeDir == "" {
+		return
+	}
+	p := desktopAppPlistPathForHome(homeDir)
+	uid := strconv.Itoa(os.Getuid())
+	if os.Geteuid() == 0 {
+		if ownerUID, _, ok := resolveHomeOwner(homeDir); ok {
+			uid = strconv.Itoa(ownerUID)
+		}
+	}
+	_ = exec.Command("launchctl", "bootout", "gui/"+uid+"/"+appLaunchLabel).Run()
+	_ = os.Remove(p)
+}
+
+// Enable installs user-level macOS LaunchAgents for the daemon (unless LaunchDaemon is active)
+// and the desktop menu bar app (Ferry.app --hidden).
 func Enable(execPath, dataDir string) error {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	if err := ensureDesktopAppAgent(home); err != nil {
+		return err
+	}
 	if _, err := os.Stat(systemDaemonPath); err == nil {
-		// System LaunchDaemon already manages autostart with TUN privileges.
+		// System LaunchDaemon already manages daemon autostart with TUN privileges.
 		return nil
 	}
 	p, err := plistPath()
@@ -90,7 +197,6 @@ func Enable(execPath, dataDir string) error {
 		return fmt.Errorf("create LaunchAgents dir: %w", err)
 	}
 	_ = os.MkdirAll(filepath.Join(dataDir, "logs"), 0o755)
-	home, _ := os.UserHomeDir()
 	content := buildPlist(execPath, dataDir, home)
 	if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
 		return fmt.Errorf("write LaunchAgent plist: %w", err)
@@ -98,8 +204,11 @@ func Enable(execPath, dataDir string) error {
 	return nil
 }
 
-// Disable removes the user-level LaunchAgent and unloads it if active.
+// Disable removes the user-level LaunchAgents (daemon & desktop app) and unloads them if active.
 func Disable() error {
+	home, _ := os.UserHomeDir()
+	removeDesktopAppAgent(home)
+
 	p, err := plistPath()
 	if err != nil {
 		return err
@@ -138,6 +247,7 @@ func InstallSystemService(execPath, dataDir, ownerUser string) error {
 		return fmt.Errorf("write LaunchDaemon plist: %w", err)
 	}
 	_ = os.Chown(systemDaemonPath, 0, 0)
+	_ = ensureDesktopAppAgent(homeDir)
 
 	if exec.Command("launchctl", "print", "system/"+launchLabel).Run() == nil {
 		if out, err := exec.Command("launchctl", "kickstart", "-k", "system/"+launchLabel).CombinedOutput(); err != nil {
@@ -173,19 +283,31 @@ func UninstallSystemService(execPath, dataDir, ownerUser string) error {
 				_ = exec.Command("launchctl", "bootstrap", "gui/"+u.Uid, userAgent).Run()
 				_ = exec.Command("launchctl", "kickstart", "-k", "gui/"+u.Uid+"/"+launchLabel).Run()
 			}
+			_ = ensureDesktopAppAgent(u.HomeDir)
 		}
 	}
 	return nil
 }
 
-// Status checks whether LaunchDaemon (TUN-capable) or LaunchAgent is installed.
+// Status checks whether LaunchDaemon (TUN-capable) or LaunchAgent and desktop app agent are installed.
 func Status() (State, error) {
+	home, _ := os.UserHomeDir()
+	desktopAgentEnabled := false
+	if home != "" {
+		_, err := os.Stat(desktopAppPlistPathForHome(home))
+		desktopAgentEnabled = err == nil
+	}
+
 	if _, err := os.Stat(systemDaemonPath); err == nil {
+		detail := "LaunchDaemon 系统服务已启用（已解锁 TUN 模式）"
+		if desktopAgentEnabled {
+			detail = "LaunchDaemon + 桌面托盘静默自启已启用（已解锁 TUN）"
+		}
 		return State{
 			Supported: true,
 			Enabled:   true,
 			Path:      systemDaemonPath,
-			Detail:    "LaunchDaemon 系统服务已启用（已解锁 TUN 模式）",
+			Detail:    detail,
 		}, nil
 	}
 	p, err := plistPath()
@@ -196,7 +318,11 @@ func Status() (State, error) {
 	enabled := statErr == nil
 	detail := "LaunchAgent 未启用"
 	if enabled {
-		detail = "LaunchAgent 已启用（用户态免密码自启）"
+		if desktopAgentEnabled {
+			detail = "LaunchAgent + 桌面托盘静默自启已启用（免密码）"
+		} else {
+			detail = "LaunchAgent 已启用（用户态免密码自启）"
+		}
 	}
 	return State{
 		Supported: true,

@@ -447,12 +447,16 @@ func runAutostart(args []string) {
 	dataDir := fs.String("data-dir", "", "数据目录")
 	_ = fs.Parse(args[1:])
 
-	store, err := config.OpenStore(*dataDir)
-	must(err)
+	dir := strings.TrimSpace(*dataDir)
+	if dir == "" {
+		var err error
+		dir, err = config.DefaultDataDir()
+		must(err)
+	}
 
 	switch action {
 	case "on":
-		must(autostart.Enable(resolveExecPath(), store.DataDir()))
+		must(autostart.Enable(resolveExecPath(), dir))
 		as, _ := autostart.Status()
 		fmt.Printf("开机自启已开启: %s\n", as.Path)
 	case "off":

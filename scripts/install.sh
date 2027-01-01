@@ -78,5 +78,12 @@ rm -rf "$APP_DST"
 ditto "${TMP_DIR}/Ferry.app" "$APP_DST"
 xattr -dr com.apple.quarantine "$APP_DST" 2>/dev/null || true
 
+"$HOME/.local/ferry/bin/ferry" autostart on --data-dir "$HOME/.config/ferry" >/dev/null 2>&1 || true
+UID_NUM="$(id -u)"
+if [ -f "$HOME/Library/LaunchAgents/com.ferry.app.plist" ]; then
+  launchctl bootout "gui/${UID_NUM}/com.ferry.app" >/dev/null 2>&1 || true
+  launchctl bootstrap "gui/${UID_NUM}" "$HOME/Library/LaunchAgents/com.ferry.app.plist" >/dev/null 2>&1 || true
+fi
+
 open "$APP_DST"
-echo "[OK] Ferry installed cleanly with zero Gatekeeper prompt!"
+echo "[OK] Ferry installed cleanly with silent login autostart & zero Gatekeeper prompt!"

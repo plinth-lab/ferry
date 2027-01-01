@@ -47,7 +47,8 @@ install-local: build build-desktop
 	  WAS_RUNNING=0; \
 	  if pgrep -f "Ferry.app/Contents/MacOS/Ferry" >/dev/null 2>&1; then WAS_RUNNING=1; pkill -TERM -f "Ferry.app/Contents/MacOS/Ferry" || true; sleep 0.6; fi; \
 	  rm -rf "$$APP_DST" && cp -R "apps/desktop/build/bin/Ferry.app" "$$APP_DST"; \
-	  if [ "$$WAS_RUNNING" = "1" ]; then open -a "$$APP_DST"; fi
+	  "$$HOME/.local/ferry/bin/$(APP)" autostart on --data-dir "$$HOME/.config/ferry" >/dev/null 2>&1 || true; \
+	  if [ "$$WAS_RUNNING" = "1" ]; then open -g -a "$$APP_DST" --args --hidden; fi
 	@echo "[OK] Installed ferry daemon & Ferry.app"
 
 test:
