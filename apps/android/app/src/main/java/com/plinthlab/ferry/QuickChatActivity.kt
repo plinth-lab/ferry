@@ -52,6 +52,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,7 +67,9 @@ import androidx.compose.ui.unit.dp
 import com.plinthlab.ferry.connect.ChatMessageEntry
 import com.plinthlab.ferry.core.AppInspector
 import com.plinthlab.ferry.core.FerryRepository
+import com.plinthlab.ferry.ui.components.SlidingSegmentedBar
 import com.plinthlab.ferry.ui.screens.DetailPill
+import com.plinthlab.ferry.ui.screens.QuickPinboardsOverlayContent
 import com.plinthlab.ferry.ui.theme.FerryGreen
 import com.plinthlab.ferry.ui.theme.FerryTheme
 import kotlinx.coroutines.launch
@@ -110,6 +113,7 @@ private fun QuickChatOverlay(
 ) {
     val state by FerryRepository.state.collectAsState()
     val scope = rememberCoroutineScope()
+    var overlayTab by remember { mutableIntStateOf(0) } // 0 = 消息, 1 = 收藏板
     var draft by remember { mutableStateOf("") }
     var sending by remember { mutableStateOf(false) }
     val listState = rememberLazyListState()
@@ -122,6 +126,7 @@ private fun QuickChatOverlay(
 
     LaunchedEffect(Unit) {
         FerryRepository.refreshLocalReceiverState()
+        FerryRepository.refreshQuickPanelState()
         FerryRepository.refreshChatMessages(state.activeChatGroupId)
         if (state.paired) FerryRepository.refreshDesktopAll()
     }
@@ -157,7 +162,7 @@ private fun QuickChatOverlay(
             border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
             modifier = Modifier
                 .fillMaxWidth()
-                .fillMaxHeight(0.64f)
+                .fillMaxHeight(0.68f)
                 .clickable(
                     indication = null,
                     interactionSource = remember { MutableInteractionSource() },
@@ -203,25 +208,61 @@ private fun QuickChatOverlay(
                     }
                 }
 
+                SlidingSegmentedBar(
+                    items = listOf(
+                        "消息",
+                        "收藏板 (${state.quickPinned.size})",
+                    ),
+                    selectedIndex = overlayTab,
+                    onSelect = { overlayTab = it },
+                )
+
+                if (overlayTab == 1) {
+                    val activeGroupName = groupChoices.firstOrNull { it.first == activeGid }?.second ?: "我的设备"
+                    Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                        QuickPinboardsOverlayContent(
+                            state = state,
+                            activeChatGroupId = activeGid,
+                            activeChatGroupName = activeGroupName,
+                            onCopiedAndDismiss = { msg ->
+                                onToast(msg)
+                                onDismiss()
+                            },
+                            onToast = onToast,
+                        )
+                    }
+                } else {
                 // Group Pills
                 Row(
-                    modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 30.dp)
+                        .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
                     groupChoices.forEach { (gid, gName) ->
                         val selected = gid == activeGid
                         Surface(
                             shape = RoundedCornerShape(10.dp),
                             color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
-                            modifier = Modifier.clickable { FerryRepository.selectChatGroup(gid) },
+                            modifier = Modifier
+                                .heightIn(min = 28.dp)
+                                .clickable { FerryRepository.selectChatGroup(gid) },
                         ) {
-                            Text(
-                                text = gName,
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-                                color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            Box(
+                                contentAlignment = Alignment.Center,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp),
-                            )
+                            ) {
+                                Text(
+                                    text = gName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                )
+                            }
                         }
                     }
                 }
@@ -328,6 +369,7 @@ private fun QuickChatOverlay(
                             )
                         }
                     }
+                }
                 }
             }
         }

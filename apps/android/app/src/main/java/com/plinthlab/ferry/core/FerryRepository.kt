@@ -12,7 +12,9 @@ import android.net.Uri
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.plinthlab.ferry.FerryPrefs
+import androidx.core.content.FileProvider
 import com.plinthlab.ferry.PairedHost
+import com.plinthlab.ferry.expand.TextExpandEngine
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
@@ -298,6 +300,33 @@ data class LocalReceiverState(
     val lastError: String = "",
 )
 
+data class PinboardEntry(
+    val id: String,
+    val name: String,
+    val color: String = "blue",
+    val order: Int = 0,
+    val sharedGroupId: String = "",
+    val createdAt: Long = 0L,
+)
+
+data class QuickClipEntry(
+    val id: String,
+    val kind: String = "text", // "text" | "link" | "image" | "file"
+    val title: String = "",
+    val text: String = "",
+    val keyword: String = "",
+    val charCount: Int = 0,
+    val imageId: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val fileName: String = "",
+    val fileSize: Long = 0L,
+    val sourceApp: String = "",
+    val sourceDevice: String = "",
+    val pinboardId: String = "",
+    val createdAt: Long = 0L,
+)
+
 data class FerryUiState(
     val coreVersion: String = "",
     val vpnRunning: Boolean = false,
@@ -344,6 +373,9 @@ data class FerryUiState(
     val desktopOnline: Boolean = false,
     val desktopInfo: DesktopInfo? = null,
     val clipboardItems: List<ClipboardEntry> = emptyList(),
+    val pinboards: List<PinboardEntry> = emptyList(),
+    val quickPinned: List<QuickClipEntry> = emptyList(),
+    val quickHistory: List<QuickClipEntry> = emptyList(),
     val sharedFiles: List<SharedFileEntry> = emptyList(),
     val syncingBundle: Boolean = false,
     val uploadProgress: Float? = null,
@@ -892,6 +924,7 @@ object FerryRepository {
         runCatching {
             val summary = Ferrycore.cloudSyncNow()
             refreshCoreState()
+            refreshQuickPanelState()
             summary
         }
     }
@@ -927,6 +960,7 @@ object FerryRepository {
         runCatching {
             val msg = Ferrycore.cloudSyncPullApply(sourceId, strategy)
             refreshCoreState()
+            refreshQuickPanelState()
             msg
         }
     }
@@ -935,6 +969,7 @@ object FerryRepository {
         runCatching {
             Ferrycore.cloudSyncRestoreBackup(name)
             refreshCoreState()
+            refreshQuickPanelState()
         }
     }
 
@@ -1539,6 +1574,7 @@ object FerryRepository {
             }
             _state.update { it.copy(localReceivedFiles = files) }
         }
+        refreshQuickPanelState()
     }
 
     private fun parseAndApplyReceiverStatus(raw: String) {
@@ -2127,4 +2163,160 @@ object FerryRepository {
         sseCall?.cancel()
         sseCall = null
     }
+
+    // =========================================================================
+    // Pinboards & Text Expansion (OCR-free, synced via E2E Cloud Sync)
+    // =========================================================================
+
+    suspend fun ensureQuickPanelLoadedForExpand() = withContext(Dispatchers.IO) {
+        ensureCoreInitialized(null)
+        refreshQuickPanelState()
+    }
+
+    fun refreshQuickPanelState() {
+        if (!coreInitialized) return
+        runCatching {
+            val root = JSONObject(Ferrycore.connectQuickStateJSON())
+            val boardsArr = root.optJSONArray("boards")
+            val boards = buildList {
+                if (boardsArr != null) {
+                    for (i in 0 until boardsArr.length()) {
+                        val o = boardsArr.optJSONObject(i) ?: continue
+                        add(
+                            PinboardEntry(
+                                id = o.optString("id"),
+                                name = o.optString("name"),
+                                color = o.optString("color", "blue"),
+                                order = o.optInt("order", i),
+                                sharedGroupId = o.optString("shared_group_id"),
+                                createdAt = o.optLong("created_at"),
+                            )
+                        )
+                    }
+                }
+            }.sortedBy { it.order }
+
+            fun parseClips(arr: JSONArray?): List<QuickClipEntry> = buildList {
+                if (arr == null) return@buildList
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    add(
+                        QuickClipEntry(
+                            id = o.optString("id"),
+                            kind = o.optString("kind", "text"),
+                            title = o.optString("title"),
+                            text = o.optString("text"),
+                            keyword = o.optString("keyword"),
+                            charCount = o.optInt("char_count"),
+                            imageId = o.optString("image_id"),
+                            width = o.optInt("width"),
+                            height = o.optInt("height"),
+                            fileName = o.optString("file_name"),
+                            fileSize = o.optLong("file_size"),
+                            sourceApp = o.optString("source_app"),
+                            sourceDevice = o.optString("source_device"),
+                            pinboardId = o.optString("pinboard_id"),
+                            createdAt = o.optLong("created_at"),
+                        )
+                    )
+                }
+            }
+
+            val pinned = parseClips(root.optJSONArray("pinned"))
+            val history = parseClips(root.optJSONArray("history"))
+            _state.update {
+                it.copy(
+                    pinboards = boards,
+                    quickPinned = pinned,
+                    quickHistory = history,
+                )
+            }
+            TextExpandEngine.updateFromClips(pinned)
+        }
+    }
+
+    suspend fun createPinboard(name: String, color: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureCoreInitialized(null)
+            Ferrycore.connectQuickCreateBoard(name.trim(), color.trim().ifBlank { "blue" })
+            refreshQuickPanelState()
+        }
+    }
+
+    suspend fun updatePinboard(id: String, name: String, color: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureCoreInitialized(null)
+            Ferrycore.connectQuickUpdateBoard(id, name.trim(), color.trim())
+            refreshQuickPanelState()
+        }
+    }
+
+    suspend fun deletePinboard(id: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureCoreInitialized(null)
+            Ferrycore.connectQuickDeleteBoard(id)
+            refreshQuickPanelState()
+        }
+    }
+
+    suspend fun addQuickSnippet(
+        boardId: String,
+        title: String,
+        text: String,
+        keyword: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureCoreInitialized(null)
+            Ferrycore.connectQuickAddSnippet(boardId.trim(), title.trim(), text, keyword.trim())
+            refreshQuickPanelState()
+        }
+    }
+
+    suspend fun updateQuickClip(
+        id: String,
+        title: String,
+        text: String,
+        keyword: String,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureCoreInitialized(null)
+            Ferrycore.connectQuickUpdateItem(id, title.trim(), text, keyword.trim())
+            refreshQuickPanelState()
+        }
+    }
+
+    suspend fun pinQuickClip(itemId: String, boardId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureCoreInitialized(null)
+            Ferrycore.connectQuickPinItem(itemId, boardId.trim())
+            refreshQuickPanelState()
+        }
+    }
+
+    suspend fun deleteQuickClip(id: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureCoreInitialized(null)
+            Ferrycore.connectQuickDeleteItem(id)
+            refreshQuickPanelState()
+        }
+    }
+
+    fun quickImagePath(imageId: String): String {
+        if (!coreInitialized || imageId.isBlank()) return ""
+        return runCatching { Ferrycore.connectQuickImagePath(imageId) }.getOrDefault("")
+    }
+
+    fun copyQuickImageToClipboard(imageId: String): Boolean {
+        val path = quickImagePath(imageId)
+        if (path.isBlank()) return false
+        val file = File(path)
+        if (!file.exists()) return false
+        return runCatching {
+            val uri = FileProvider.getUriForFile(appContext, "${appContext.packageName}.fileprovider", file)
+            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            cm.setPrimaryClip(ClipData.newUri(appContext.contentResolver, "Ferry Image", uri))
+            true
+        }.getOrDefault(false)
+    }
+
 }

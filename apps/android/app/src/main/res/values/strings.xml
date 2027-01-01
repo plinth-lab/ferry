@@ -1,4 +1,6 @@
 <resources>
     <string name="app_name">Ferry</string>
     <string name="tile_label">Ferry 代理</string>
+    <string name="text_expand_service_label">Ferry 打字展开</string>
+    <string name="text_expand_service_desc">监听任意输入框中的收藏板触发词（如 ;mail），自动原位展开为完整常用文本；自动跳过密码框，不上传任何输入内容。</string>
 </resources>

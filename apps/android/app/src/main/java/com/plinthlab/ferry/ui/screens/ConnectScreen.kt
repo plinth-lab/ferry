@@ -140,7 +140,8 @@ fun ConnectScreen(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var topTab by remember { mutableIntStateOf(0) } // 0 = 消息, 1 = 设备
+    var topTab by remember { mutableIntStateOf(0) } // 0 = 消息, 1 = 收藏板, 2 = 设备
+    var pinboardsAddTrigger by remember { mutableIntStateOf(0) }
     var openChatGroupId by remember { mutableStateOf<String?>(null) }
 
     var renameSelfOpen by remember { mutableStateOf(false) }
@@ -374,6 +375,13 @@ fun ConnectScreen(
                             ) {
                                 Icon(Icons.Rounded.Add, "新建分组", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
                             }
+                        } else if (topTab == 1) {
+                            IconButton(
+                                onClick = { pinboardsAddTrigger++ },
+                                modifier = Modifier.size(36.dp),
+                            ) {
+                                Icon(Icons.Rounded.Add, "新建收藏片段", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(22.dp))
+                            }
                         } else {
                             IconButton(
                                 enabled = !state.scanningNearby,
@@ -399,6 +407,7 @@ fun ConnectScreen(
                 SlidingSegmentedBar(
                     items = listOf(
                         "消息",
+                        "收藏板",
                         "设备 (${state.pairedHosts.size})",
                     ),
                     selectedIndex = topTab,
@@ -436,8 +445,15 @@ fun ConnectScreen(
 
                     item { Spacer(Modifier.height(12.dp)) }
                 }
+            } else if (topTab == 1) {
+                // Tab 1: Pinboards & Text Expansion Snippets (OCR-free)
+                PinboardsTab(
+                    state = state,
+                    externalAddTrigger = pinboardsAddTrigger,
+                    onToast = onToast,
+                )
             } else {
-                // Tab 1: Pure Devices & Pairing Management (3 clean cards)
+                // Tab 2: Pure Devices & Pairing Management (3 clean cards)
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 4.dp),
