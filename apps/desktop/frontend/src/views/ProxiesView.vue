@@ -446,7 +446,7 @@ defineExpose({ reload: loadProxies })
             <span class="node-name" :title="node.name">{{ node.name }}</span>
           </div>
           <div class="node-meta">
-            <span class="node-type" :title="node.resolvedNow ? `${node.type} · 当前节点: ${node.resolvedNow}` : node.type">{{ node.type }}<template v-if="node.resolvedNow"> · <b class="sub-leaf">{{ node.resolvedNow }}</b></template></span>
+            <span class="node-type" :title="node.resolvedNow ? `${node.type} · 当前节点: ${node.resolvedNow}` : node.type"><b v-if="node.resolvedNow" class="sub-leaf">{{ node.resolvedNow }}</b><template v-else>{{ node.type }}</template></span>
             <span class="delay-pill" :class="delayClass(node)">{{ delayText(node) }}</span>
           </div>
         </button>
@@ -569,7 +569,7 @@ defineExpose({ reload: loadProxies })
 
 .node-grid {
   position: relative; z-index: 1;
-  display: grid; grid-template-columns: repeat(auto-fill, minmax(196px, 1fr)); gap: 8px;
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(216px, 1fr)); gap: 8px;
   padding: 2px 14px 14px; background: var(--native-surface); border-radius: 0 0 10px 10px;
 }
 .node-card {

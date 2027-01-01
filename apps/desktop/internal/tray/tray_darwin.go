@@ -63,6 +63,16 @@ func ferryTrayOnQuit() {
 	}
 }
 
+//export ferryTrayOnVisibility
+func ferryTrayOnVisibility(visible C.int) {
+	cbMu.RLock()
+	fn := activeCB.OnVisibility
+	cbMu.RUnlock()
+	if fn != nil {
+		go fn(visible != 0)
+	}
+}
+
 func Start(cb Callbacks) {
 	cbMu.Lock()
 	activeCB = cb

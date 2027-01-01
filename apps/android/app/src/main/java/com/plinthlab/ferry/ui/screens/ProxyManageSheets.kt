@@ -51,6 +51,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.compose.material.icons.rounded.CloudQueue
+import androidx.compose.material.icons.rounded.LaptopMac
+import androidx.compose.material.icons.rounded.PhoneAndroid
+import androidx.compose.material.icons.rounded.QrCodeScanner
+import androidx.compose.material.icons.rounded.Sync
+import com.plinthlab.ferry.PairedHost
+import com.plinthlab.ferry.core.FerryUiState
 import com.plinthlab.ferry.core.CustomGroupItem
 import com.plinthlab.ferry.core.FerryRepository
 import com.plinthlab.ferry.core.ProfileSummary
@@ -90,9 +97,9 @@ fun SyncConfirmSheet(
                 .padding(bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            Text("同步电脑端配置", style = MaterialTheme.typography.headlineSmall)
+            Text("确认配置同步方式", style = MaterialTheme.typography.headlineSmall)
             Text(
-                text = "来自 ${preview.hostName.ifBlank { "Ferry 电脑端" }}：共 ${preview.remoteProfiles} 份订阅 · ${preview.remoteRules} 条规则 · ${preview.remoteGroups} 个自定义组",
+                text = "来源：${preview.hostName.ifBlank { "已配对设备" }} · 共 ${preview.remoteProfiles} 份订阅 · ${preview.remoteRules} 条规则 · ${preview.remoteGroups} 个自定义组",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -150,7 +157,7 @@ fun SyncConfirmSheet(
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                         Text("智能合并（推荐）", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                         Text(
-                            text = "按 ID / 链接更新电脑端最新配置，同时完整保留手机本地独有的订阅与规则。",
+                            text = "按 ID / 链接并入来源设备的最新配置，完整保留本机独有的订阅、规则与已选节点。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -182,9 +189,9 @@ fun SyncConfirmSheet(
                         Icon(Icons.Rounded.AutoAwesome, null, tint = FerryRed, modifier = Modifier.size(20.dp))
                     }
                     Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("以电脑端为准完全覆盖", style = MaterialTheme.typography.titleSmall, color = FerryRed)
+                        Text("完全覆盖本机配置", style = MaterialTheme.typography.titleSmall, color = FerryRed)
                         Text(
-                            text = "清空手机端本地差异项，使订阅、规则和自定义组与电脑端保持 100% 镜像一致。",
+                            text = "清空本机差异项，使订阅、规则与自定义组与来源设备保持 100% 一致（与云同步统一模式一致）。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -741,6 +748,196 @@ fun EditSubscriptionSheet(
                     .height(48.dp),
             ) {
                 Text(if (busy) "保存中..." else "保存修改", style = MaterialTheme.typography.titleSmall)
+            }
+        }
+    }
+}
+
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+fun ConfigSyncHubSheet(
+    state: FerryUiState,
+    onDismiss: () -> Unit,
+    onPickHost: (PairedHost) -> Unit,
+    onOpenCloudSync: () -> Unit,
+    onOpenScan: () -> Unit,
+) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        sheetState = sheetState,
+        shape = RoundedCornerShape(topStart = 28.dp, topEnd = 28.dp),
+        containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp)
+                .padding(bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("配置同步", style = MaterialTheme.typography.headlineSmall)
+            Text(
+                text = "选择来源设备或云端，统一支持「智能合并」与「完全覆盖」两种策略。",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+
+            // 1. Local Device Config Summary
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
+                border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primaryContainer),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.PhoneAndroid, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(
+                            text = "本机配置（${state.localDeviceName.ifBlank { "当前设备" }}）",
+                            style = MaterialTheme.typography.titleSmall,
+                        )
+                        Text(
+                            text = "${state.profiles.size} 份订阅 · ${state.customGroups.size} 个自定义组 · ${state.customRoutes.size} 条规则",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
+            }
+
+            // 2. Paired LAN Devices (Multi-Host)
+            Text(
+                text = "局域网已配对设备 (${state.pairedHosts.size})",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            if (state.pairedHosts.isEmpty()) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
+                    modifier = Modifier.fillMaxWidth().springClickable { onOpenScan() },
+                ) {
+                    Row(
+                        modifier = Modifier.padding(14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    ) {
+                        Icon(Icons.Rounded.QrCodeScanner, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("暂未配对其他设备", style = MaterialTheme.typography.titleSmall)
+                            Text("扫码配对电脑或另一台设备即可互拉配置", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                    }
+                }
+            } else {
+                state.pairedHosts.forEach { host ->
+                    val online = state.pairedHostOnlineMap[host.id] ?: (host.id == state.activeHostId && state.desktopOnline)
+                    val allowed = host.allowConfigSync
+                    Surface(
+                        shape = RoundedCornerShape(16.dp),
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(
+                            width = if (online && allowed) 1.dp else 0.8.dp,
+                            color = if (online && allowed) MaterialTheme.colorScheme.primary.copy(alpha = 0.5f) else MaterialTheme.colorScheme.outlineVariant,
+                        ),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .springClickable(enabled = !state.syncingBundle && allowed) { onPickHost(host) },
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(38.dp)
+                                    .clip(CircleShape)
+                                    .background(if (online) FerryGreen.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Icon(
+                                    Icons.Rounded.LaptopMac,
+                                    null,
+                                    tint = if (online) FerryGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(20.dp),
+                                )
+                            }
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(host.name, style = MaterialTheme.typography.titleSmall)
+                                    Text(
+                                        text = if (online) "在线" else "离线",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (online) FerryGreen else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    )
+                                }
+                                Text(
+                                    text = "${host.hostIp}:${host.hostPort} · ${host.groupName}" + if (!allowed) "（该分组未开配置同步）" else "",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (allowed) {
+                                Icon(Icons.Rounded.Sync, "拉取配置", tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 3. Encrypted Cloud Sync (WebDAV / S3)
+            Text(
+                text = "加密云端（WebDAV / S3）",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.38f),
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth().springClickable { onOpenCloudSync() },
+            ) {
+                Row(
+                    modifier = Modifier.padding(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(38.dp)
+                            .clip(CircleShape)
+                            .background(MaterialTheme.colorScheme.primary),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Icon(Icons.Rounded.CloudQueue, null, tint = Color.White, modifier = Modifier.size(20.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text("云端同步（WebDAV / S3）", style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.primary)
+                        Text(
+                            text = "端到端加密拉取或推送云端快照，共用合并 / 覆盖规则",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                }
             }
         }
     }

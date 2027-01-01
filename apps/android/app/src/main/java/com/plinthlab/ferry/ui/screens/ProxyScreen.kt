@@ -78,6 +78,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -139,6 +140,7 @@ fun ProxyScreen(
     var editingGroup by remember { mutableStateOf<CustomGroupItem?>(null) }
     var addRuleSheet by remember { mutableStateOf(false) }
     var editingRule by remember { mutableStateOf<RouteRuleItem?>(null) }
+    var configSyncHubSheet by remember { mutableStateOf(false) }
     var cloudSyncSheet by remember { mutableStateOf(false) }
     var syncPreview by remember { mutableStateOf<SyncPreviewInfo?>(null) }
     var pickingService by remember { mutableStateOf<ServicePresetItem?>(null) }
@@ -156,15 +158,11 @@ fun ProxyScreen(
         }
     }
 
-    fun triggerSyncPreview() {
-        if (!state.paired) {
-            onOpenScanTab()
-            return
-        }
+    fun openConfigSyncHub() {
+        configSyncHubSheet = true
         scope.launch {
-            FerryRepository.fetchSyncPreview()
-                .onSuccess { syncPreview = it }
-                .onFailure { onToast(it.message ?: "无法连接电脑端获取配置") }
+            FerryRepository.scanNearbyPeers()
+            FerryRepository.refreshAllPairedHostsStatus()
         }
     }
 
@@ -188,14 +186,14 @@ fun ProxyScreen(
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    // Sync button (opens Merge vs Overwrite preview sheet!)
+                    // Unified Config Sync button (LAN paired devices + Cloud WebDAV/S3)
                     Surface(
                         shape = CircleShape,
                         color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
                         shadowElevation = 0.5.dp,
                         modifier = Modifier.springClickable(enabled = !state.syncingBundle) {
-                            triggerSyncPreview()
+                            openConfigSyncHub()
                         },
                     ) {
                         Row(
@@ -214,31 +212,10 @@ fun ProxyScreen(
                                 )
                             }
                             Text(
-                                text = if (state.paired) "同步" else "配对",
+                                text = "配置同步",
                                 style = MaterialTheme.typography.labelMedium,
                                 maxLines = 1,
                                 softWrap = false,
-                            )
-                        }
-                    }
-
-                    // Cloud Sync pill
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
-                        shadowElevation = 0.5.dp,
-                        modifier = Modifier.springClickable { cloudSyncSheet = true },
-                    ) {
-                        Box(
-                            modifier = Modifier.padding(9.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Icon(
-                                Icons.Rounded.CloudQueue,
-                                "加密云同步",
-                                modifier = Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.primary,
                             )
                         }
                     }
@@ -282,7 +259,7 @@ fun ProxyScreen(
         item {
             SlidingSegmentedBar(
                 items = listOf(
-                    "节点 (${state.groups.size})",
+                    "节点 (${state.allNodes.size.takeIf { it > 0 } ?: state.groups.size})",
                     "订阅 (${state.profiles.size})",
                     "规则与组 (${state.customRoutes.size + state.customGroups.size})",
                 ),
@@ -308,8 +285,6 @@ fun ProxyScreen(
                         refreshingId = refreshingProfileId,
                         onAddSub = { addSubSheet = true },
                         onEditProfile = { editingProfile = it },
-                        onOpenCloudSync = { cloudSyncSheet = true },
-                        onSyncDesktop = { triggerSyncPreview() },
                         onRefreshProfile = { id ->
                             refreshingProfileId = id
                             scope.launch {
@@ -338,6 +313,29 @@ fun ProxyScreen(
     }
 
     // Native Bottom Sheets
+    if (configSyncHubSheet) {
+        ConfigSyncHubSheet(
+            state = state,
+            onDismiss = { configSyncHubSheet = false },
+            onPickHost = { host ->
+                configSyncHubSheet = false
+                scope.launch {
+                    FerryRepository.fetchSyncPreviewFromHost(host)
+                        .onSuccess { syncPreview = it }
+                        .onFailure { onToast(it.message ?: "无法连接 ${host.name} 获取配置") }
+                }
+            },
+            onOpenCloudSync = {
+                configSyncHubSheet = false
+                cloudSyncSheet = true
+            },
+            onOpenScan = {
+                configSyncHubSheet = false
+                onOpenScanTab()
+            },
+        )
+    }
+
     syncPreview?.let { prev ->
         SyncConfirmSheet(
             preview = prev,
@@ -499,19 +497,29 @@ private fun PureProxyHeroCard(
                         )
                     }
 
-                    Text(
-                        text = when {
-                            isCapture -> "正在抓包，点下方管理"
-                            isStandalone && !activeGroup?.now.isNullOrBlank() -> "当前出口：${activeGroup?.now}"
-                            isStandalone -> "规则分流运行中"
-                            state.profiles.isNotEmpty() -> "${state.profiles.count { it.enabled }} 份订阅已就绪 · 点击开启"
-                            else -> "请先添加订阅或同步配置"
-                        },
-                        color = Color.White.copy(alpha = 0.85f),
-                        style = MaterialTheme.typography.bodySmall,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    val mainExitLabel = when {
+                        state.mainResolved.isNotBlank() && state.mainNow.isNotBlank() && state.mainResolved != state.mainNow ->
+                            "${state.mainNow} → ${state.mainResolved}"
+                        state.mainResolved.isNotBlank() -> state.mainResolved
+                        state.mainNow.isNotBlank() -> state.mainNow
+                        else -> ""
+                    }
+                    val heroSubtitle = when {
+                        isCapture -> "正在抓包，点下方管理"
+                        isStandalone && mainExitLabel.isNotBlank() -> "当前出口：$mainExitLabel"
+                        isStandalone -> "规则分流运行中"
+                        state.profiles.isEmpty() -> "请先添加订阅或同步配置"
+                        else -> ""
+                    }
+                    if (heroSubtitle.isNotBlank()) {
+                        Text(
+                            text = heroSubtitle,
+                            color = Color.White.copy(alpha = 0.85f),
+                            style = MaterialTheme.typography.bodySmall,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
 
                     // Compact status pills (pure proxy info only!)
                     if (isStandalone) {
@@ -712,62 +720,105 @@ private fun NodesSubTab(
             }
         }
 
-        // Proxy Groups & 2-Column Tactile Nodes Grid
-        if (state.groups.isNotEmpty() && activeGroup != null) {
+        // Proxy Groups & 2-Column Tactile Nodes Grid (works both online AND offline!)
+        val hasAnyNodes = state.allNodes.isNotEmpty() || state.groups.isNotEmpty()
+        if (hasAnyNodes) {
+            val isAllTab = state.selectedGroupName == "__ALL__" || activeGroup == null
+            val displayNodes = if (isAllTab) state.allNodes else activeGroup!!.nodes
+            val displayTitle = if (isAllTab) "全部节点（主订阅优先）" else activeGroup!!.name
+            val testTargetGroup = if (isAllTab) state.defaultGroupName.ifBlank { state.groups.firstOrNull()?.name.orEmpty() } else activeGroup!!.name
+            val currentSelectedNode = if (isAllTab) state.mainResolved.ifBlank { state.mainNow } else activeGroup!!.now
+
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column {
-                        Text("策略组与节点", style = MaterialTheme.typography.titleMedium)
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("节点与策略组", style = MaterialTheme.typography.titleMedium)
                         Text(
-                            text = "当前：${activeGroup.name} · ${activeGroup.nodes.size} 个节点",
+                            text = "$displayTitle · ${displayNodes.size} 个" + if (!state.vpnRunning) " · 离线可选" else "",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
                     }
-                    val testing = state.testingGroup == activeGroup.name
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.primaryContainer,
-                        modifier = Modifier.springClickable(enabled = !testing) {
-                            scope.launch {
-                                FerryRepository.testGroupDelay(activeGroup.name)
-                                    .onSuccess { cnt -> onToast("测速完成，$cnt 个节点响应") }
-                                    .onFailure { onToast(it.message ?: "测速失败") }
-                            }
-                        },
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                    if (state.vpnRunning && testTargetGroup.isNotBlank()) {
+                        val testing = state.testingGroup == testTargetGroup
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.springClickable(enabled = !testing) {
+                                scope.launch {
+                                    FerryRepository.testGroupDelay(testTargetGroup)
+                                        .onSuccess { cnt -> onToast("测速完成，$cnt 个节点响应") }
+                                        .onFailure { onToast(it.message ?: "测速失败") }
+                                }
+                            },
                         ) {
-                            if (testing) {
-                                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
-                            } else {
-                                Icon(Icons.Rounded.Speed, null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                if (testing) {
+                                    CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 2.dp)
+                                } else {
+                                    Icon(Icons.Rounded.Speed, null, modifier = Modifier.size(15.dp), tint = MaterialTheme.colorScheme.onPrimaryContainer)
+                                }
+                                Text(
+                                    text = if (testing) "测速中..." else "一键测速",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                )
                             }
-                            Text(
-                                text = if (testing) "测速中..." else "一键测速",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onPrimaryContainer,
-                            )
                         }
                     }
                 }
 
-                // Horizontal scrollable group pills
+                // Horizontal scrollable pills: [全部节点] first + each proxy group
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
+                    if (state.allNodes.isNotEmpty()) {
+                        val bgAll by animateColorAsState(
+                            if (isAllTab) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
+                            label = "allPill",
+                        )
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = bgAll,
+                            border = if (isAllTab) null else BorderStroke(0.8.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier.springClickable { FerryRepository.selectGroupTab("__ALL__") },
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            ) {
+                                Text(
+                                    text = "全部节点",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = if (isAllTab) FontWeight.SemiBold else FontWeight.Medium,
+                                    color = if (isAllTab) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                )
+                                Text(
+                                    text = "${state.allNodes.size}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isAllTab) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.78f)
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                    }
                     state.groups.forEach { g ->
-                        val selected = g.name == activeGroup.name
+                        val selected = !isAllTab && g.name == activeGroup?.name
                         val bg by animateColorAsState(
                             if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surface,
                             label = "grpPill",
@@ -801,8 +852,8 @@ private fun NodesSubTab(
                     }
                 }
 
-                // Compact search bar when active group has many nodes
-                if (activeGroup.nodes.size > 10) {
+                // Compact search bar when display list has many nodes
+                if (displayNodes.size > 10) {
                     OutlinedTextField(
                         value = nodeQuery,
                         onValueChange = onNodeQueryChange,
@@ -819,10 +870,10 @@ private fun NodesSubTab(
                     )
                 }
 
-                val filteredNodes = remember(activeGroup.nodes, nodeQuery) {
+                val filteredNodes = remember(displayNodes, nodeQuery) {
                     val kw = nodeQuery.trim().lowercase()
-                    if (kw.isBlank()) activeGroup.nodes else activeGroup.nodes.filter {
-                        it.name.lowercase().contains(kw) || it.type.lowercase().contains(kw)
+                    if (kw.isBlank()) displayNodes else displayNodes.filter {
+                        it.name.lowercase().contains(kw) || it.type.lowercase().contains(kw) || it.profileName.lowercase().contains(kw)
                     }
                 }
 
@@ -835,14 +886,19 @@ private fun NodesSubTab(
                             horizontalArrangement = Arrangement.spacedBy(9.dp),
                         ) {
                             pair.forEach { node ->
+                                val isSelected = if (isAllTab) {
+                                    node.name == state.mainNow || node.name == state.mainResolved
+                                } else {
+                                    node.name == currentSelectedNode
+                                }
                                 NativeNodeCard(
                                     node = node,
-                                    selected = node.name == activeGroup.now,
+                                    selected = isSelected,
                                     modifier = Modifier.weight(1f),
                                     onClick = {
                                         scope.launch {
-                                            FerryRepository.selectNode(activeGroup.name, node.name)
-                                                .onSuccess { onToast("已切换至 ${node.name}") }
+                                            val targetG = if (isAllTab) "__ALL__" else activeGroup!!.name
+                                            FerryRepository.selectNode(targetG, node.name)
                                                 .onFailure { onToast(it.message ?: "该分组为自动选点") }
                                         }
                                     },
@@ -898,70 +954,28 @@ private fun SubscriptionsSubTab(
     refreshingId: String,
     onAddSub: () -> Unit,
     onEditProfile: (ProfileSummary) -> Unit,
-    onOpenCloudSync: () -> Unit,
-    onSyncDesktop: () -> Unit,
     onRefreshProfile: (String) -> Unit,
     onToast: (String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
 
     Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        // Native Quick Actions Row
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        // Single clean primary CTA (sync lives exclusively in top-right "配置同步")
+        Surface(
+            shape = RoundedCornerShape(16.dp),
+            color = MaterialTheme.colorScheme.primary,
+            modifier = Modifier
+                .fillMaxWidth()
+                .springClickable { onAddSub() },
         ) {
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.primary,
-                modifier = Modifier
-                    .weight(1f)
-                    .springClickable { onAddSub() },
+            Row(
+                modifier = Modifier.padding(vertical = 13.dp, horizontal = 14.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
             ) {
-                Row(
-                    modifier = Modifier.padding(vertical = 13.dp, horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    Icon(Icons.Rounded.Add, null, tint = Color.White, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("添加订阅 / YAML", color = Color.White, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                }
-            }
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier
-                    .weight(1f)
-                    .springClickable { onSyncDesktop() },
-            ) {
-                Row(
-                    modifier = Modifier.padding(vertical = 13.dp, horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    Icon(Icons.Rounded.CloudSync, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("电脑同步", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                }
-            }
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                color = MaterialTheme.colorScheme.surface,
-                border = BorderStroke(0.8.dp, MaterialTheme.colorScheme.outline),
-                modifier = Modifier
-                    .springClickable { onOpenCloudSync() },
-            ) {
-                Row(
-                    modifier = Modifier.padding(vertical = 13.dp, horizontal = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    Icon(Icons.Rounded.CloudQueue, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("云同步", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                }
+                Icon(Icons.Rounded.Add, null, tint = Color.White, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(5.dp))
+                Text("添加订阅 / 导入 YAML", color = Color.White, style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
             }
         }
 
@@ -989,6 +1003,13 @@ private fun SubscriptionsSubTab(
                         profile = prof,
                         refreshing = refreshingId == prof.id,
                         onEdit = { onEditProfile(prof) },
+                        onSetPrimary = {
+                            scope.launch {
+                                FerryRepository.setActiveProfile(prof.id)
+                                    .onSuccess { onToast("已将「${prof.name}」设为主订阅，节点已重排") }
+                                    .onFailure { onToast(it.message ?: "设置失败") }
+                            }
+                        },
                         onToggle = { enabled ->
                             scope.launch {
                                 FerryRepository.toggleProfileEnabled(prof.id, enabled)
@@ -1022,6 +1043,7 @@ private fun SubscriptionRow(
     profile: ProfileSummary,
     refreshing: Boolean,
     onEdit: () -> Unit,
+    onSetPrimary: () -> Unit,
     onToggle: (Boolean) -> Unit,
     onRefresh: () -> Unit,
     onDelete: () -> Unit,
@@ -1045,6 +1067,7 @@ private fun SubscriptionRow(
                         style = MaterialTheme.typography.titleSmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
                     if (profile.isPrimary) {
                         Surface(
@@ -1057,8 +1080,23 @@ private fun SubscriptionRow(
                                 horizontalArrangement = Arrangement.spacedBy(2.dp),
                             ) {
                                 Icon(Icons.Rounded.Star, null, tint = FerryGreen, modifier = Modifier.size(11.dp))
-                                Text("主订阅", style = MaterialTheme.typography.labelSmall, color = FerryGreen)
+                                Text("主订阅", style = MaterialTheme.typography.labelSmall, color = FerryGreen, maxLines = 1, softWrap = false)
                             }
+                        }
+                    } else {
+                        Surface(
+                            shape = RoundedCornerShape(6.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.clickable { onSetPrimary() },
+                        ) {
+                            Text(
+                                text = "设为主",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
+                            )
                         }
                     }
                     Surface(
@@ -1071,6 +1109,8 @@ private fun SubscriptionRow(
                             style = MaterialTheme.typography.labelSmall,
                             color = if (profile.type == "remote") MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            softWrap = false,
                             modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp),
                         )
                     }
@@ -1277,7 +1317,7 @@ private fun RulesAndGroupsSubTab(
                                 Text(
                                     text = rule.value,
                                     style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
-                                    maxLines = 1,
+                                    maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
@@ -1285,6 +1325,7 @@ private fun RulesAndGroupsSubTab(
                                         text = rule.type,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
                                     )
                                     Text("→", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     Text(
@@ -1296,16 +1337,18 @@ private fun RulesAndGroupsSubTab(
                                             "REJECT" -> FerryRed
                                             else -> MaterialTheme.colorScheme.primary
                                         },
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
-                                    if (rule.note.isNotBlank()) {
-                                        Text(
-                                            text = "· ${rule.note}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
+                                }
+                                if (rule.note.isNotBlank()) {
+                                    Text(
+                                        text = rule.note,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
                                 }
                             }
                             IconButton(onClick = {
@@ -1379,30 +1422,30 @@ private fun NativeNodeCard(
     modifier: Modifier = Modifier,
     onClick: () -> Unit,
 ) {
+    val selectedBg = lerp(
+        MaterialTheme.colorScheme.surface,
+        MaterialTheme.colorScheme.primaryContainer,
+        0.55f,
+    )
     val borderColor by animateColorAsState(
         if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
         animationSpec = tween(200),
         label = "nodeBorder",
     )
     val bgColor by animateColorAsState(
-        if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.50f) else MaterialTheme.colorScheme.surface,
+        if (selected) selectedBg else MaterialTheme.colorScheme.surface,
         animationSpec = tween(200),
         label = "nodeBg",
-    )
-    val scale by animateFloatAsState(
-        targetValue = if (selected) 1.01f else 1f,
-        animationSpec = spring(dampingRatio = Spring.DampingRatioMediumBouncy),
-        label = "nodeSelScale",
     )
 
     Surface(
         modifier = modifier
-            .graphicsLayer { scaleX = scale; scaleY = scale }
-            .springClickable(pressedScale = 0.95f, onClick = onClick),
+            .springClickable(pressedScale = 0.97f, onClick = onClick),
         shape = RoundedCornerShape(16.dp),
         color = bgColor,
-        shadowElevation = if (selected) 1.5.dp else 0.5.dp,
-        border = BorderStroke(if (selected) 1.4.dp else 0.7.dp, borderColor),
+        tonalElevation = 0.dp,
+        shadowElevation = 0.dp,
+        border = BorderStroke(if (selected) 1.5.dp else 0.8.dp, borderColor),
     ) {
         Column(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),

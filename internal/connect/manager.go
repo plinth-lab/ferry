@@ -61,8 +61,10 @@ type DevicePublic struct {
 	Platform    string `json:"platform"`
 	IP          string `json:"ip"`
 	Port        int    `json:"port,omitempty"`
-	GroupID     string `json:"group_id"`
-	GroupName   string `json:"group_name,omitempty"`
+	GroupID     string   `json:"group_id"`
+	GroupName   string   `json:"group_name,omitempty"`
+	GroupIDs    []string `json:"group_ids,omitempty"`
+	GroupNames  []string `json:"group_names,omitempty"`
 	PairedAt    int64  `json:"paired_at"`
 	LastSeen    int64  `json:"last_seen"`
 	Online      bool   `json:"online"`
@@ -138,6 +140,7 @@ type Status struct {
 	OnlineCount    int               `json:"online_count"`
 	ClipboardCount int               `json:"clipboard_count"`
 	FileCount      int               `json:"file_count"`
+	MessageCount   int               `json:"message_count"`
 	LastError      string            `json:"last_error,omitempty"`
 }
 
@@ -148,6 +151,7 @@ type persistedState struct {
 	Groups    []DeviceGroup  `json:"groups,omitempty"`
 	Devices   []Device       `json:"devices"`
 	Files     []TransferFile `json:"files"`
+	Messages  []ChatMessage  `json:"messages,omitempty"`
 }
 
 // Manager coordinates LAN device pairing, clipboard sync, file transfers, and capture linkage.
@@ -169,6 +173,7 @@ type Manager struct {
 	activeStreams  map[string]int    // device ID -> active SSE count
 	clipboard      []ClipboardItem
 	files          []TransferFile
+	messages       []ChatMessage
 	pending        []PendingTransfer
 	offers         map[string]*TransferOffer
 	ignoredPeers   map[string]int64
@@ -261,6 +266,10 @@ func (m *Manager) loadState() {
 				m.devices[cp.ID] = &cp
 				m.tokenIndex[cp.Token] = cp.ID
 			}
+			m.messages = ps.Messages
+			if len(m.messages) > maxChatMessages {
+				m.messages = m.messages[:maxChatMessages]
+			}
 			for _, f := range ps.Files {
 				if f.StoredPath != "" {
 					if _, err := os.Stat(f.StoredPath); err == nil {
@@ -309,6 +318,7 @@ func (m *Manager) saveStateLocked() {
 		Groups:    grps,
 		Devices:   devs,
 		Files:     m.files,
+		Messages:  m.messages,
 	}
 	raw, err := json.MarshalIndent(ps, "", "  ")
 	if err != nil {
@@ -541,6 +551,7 @@ func (m *Manager) Status() Status {
 	selfID := m.selfID
 	clipCount := len(m.clipboard)
 	fileCount := len(m.files)
+	msgCount := len(m.messages)
 	now := time.Now().Unix()
 	groups := m.listGroupsLocked(now)
 	devs := make([]DevicePublic, 0, len(m.devices))
@@ -554,6 +565,7 @@ func (m *Manager) Status() Status {
 		if g := m.groups[d.GroupID]; g != nil {
 			gName = g.Name
 		}
+		gIDs, gNames := m.deviceGroupsLocked(d)
 		devs = append(devs, DevicePublic{
 			ID:          d.ID,
 			Fingerprint: d.Fingerprint,
@@ -563,6 +575,8 @@ func (m *Manager) Status() Status {
 			Port:        d.Port,
 			GroupID:     d.GroupID,
 			GroupName:   gName,
+			GroupIDs:    gIDs,
+			GroupNames:  gNames,
 			PairedAt:    d.PairedAt,
 			LastSeen:    d.LastSeen,
 			Online:      on,
@@ -606,6 +620,7 @@ func (m *Manager) Status() Status {
 		OnlineCount:    onlineCount,
 		ClipboardCount: clipCount,
 		FileCount:      fileCount,
+		MessageCount:   msgCount,
 		LastError:      lastErr,
 	}
 }
@@ -872,9 +887,19 @@ func (m *Manager) PushClipboardToGroup(groupID, content, fromID, fromName string
 	if len(m.clipboard) > maxClipboardItems {
 		m.clipboard = m.clipboard[:maxClipboardItems]
 	}
+	chatMsg := m.appendMessageLocked(ChatMessage{
+		ID:         "msg-" + item.ID,
+		GroupID:    groupID,
+		Kind:       "clipboard",
+		SenderID:   fromID,
+		SenderName: fromName,
+		CreatedAt:  item.CreatedAt,
+		Text:       content,
+	})
 	m.mu.Unlock()
 
 	m.publish(Event{Type: "clipboard", Payload: item})
+	m.publish(Event{Type: "message_added", Payload: chatMsg})
 	return item, nil
 }
 
@@ -1061,6 +1086,8 @@ func (m *Manager) buildLANHandler() http.Handler {
 	mux.HandleFunc("/m/api/files/", m.handleMobileFileAction)
 	mux.HandleFunc("/m/api/events", m.handleMobileEvents)
 	mux.HandleFunc("/m/api/sync-bundle", m.handleMobileSyncBundle)
+	mux.HandleFunc("/m/api/messages", m.handleMobileMessages)
+	mux.HandleFunc("/m/api/groups/sync", m.handleMobileGroupsSync)
 	return mux
 }
 
@@ -1221,6 +1248,7 @@ func (m *Manager) handleMobileInfo(w http.ResponseWriter, r *http.Request) {
 		mitmAllowLAN = ms.AllowLAN
 	}
 	m.mu.RLock()
+	selfID := m.selfID
 	gName := "我的设备"
 	clipOn := false
 	autoClip := false
@@ -1231,9 +1259,15 @@ func (m *Manager) handleMobileInfo(w http.ResponseWriter, r *http.Request) {
 		autoClip = g.AutoClipboard
 		isPersonal = g.IsPersonal
 	}
+	gIDs, gNames := m.deviceGroupsLocked(dev)
+	allowSync := m.deviceAllowsConfigSyncLocked(dev)
 	m.mu.RUnlock()
 	writeJSONResp(w, http.StatusOK, map[string]any{
+		"host_id":           selfID,
 		"host_name":         m.effectiveDeviceName(st),
+		"group_ids":         gIDs,
+		"group_names":       gNames,
+		"allow_config_sync": allowSync,
 		"host_ip":           hostIP,
 		"group_id":          dev.GroupID,
 		"group_name":        gName,
@@ -1516,8 +1550,11 @@ func (m *Manager) handleMobileSyncBundle(w http.ResponseWriter, r *http.Request)
 		writeErrResp(w, http.StatusUnauthorized, "未配对")
 		return
 	}
-	if dev.GroupID != PersonalGroupID {
-		writeErrResp(w, http.StatusForbidden, "仅「我的设备」分组允许同步代理订阅与规则")
+	m.mu.RLock()
+	allowSync := m.deviceAllowsConfigSyncLocked(dev)
+	m.mu.RUnlock()
+	if !allowSync {
+		writeErrResp(w, http.StatusForbidden, "当前设备所在分组未开启「允许配置同步」")
 		return
 	}
 	if r.Method != http.MethodGet {

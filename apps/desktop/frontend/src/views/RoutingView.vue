@@ -631,18 +631,18 @@ onActivated(() => { loadRouting() })
 
       <div class="svc-grid">
         <div v-for="svc in filteredServices" :key="svc.id" class="svc-card" :class="{ assigned: !!serviceRoutes[svc.id] }">
-          <div class="svc-info">
-            <div class="svc-name">{{ svc.name }}</div>
-            <div class="svc-desc" :title="svc.desc">{{ svc.desc }}</div>
+          <div class="svc-head">
+            <div class="svc-name" :title="svc.name">{{ svc.name }}</div>
+            <NSelect
+              size="tiny"
+              filterable
+              :value="serviceRoutes[svc.id] || ''"
+              :options="serviceTargetOptions"
+              style="width: 136px; flex-shrink: 0"
+              @update:value="v => setServiceTarget(svc.id, v)"
+            />
           </div>
-          <NSelect
-            size="tiny"
-            filterable
-            :value="serviceRoutes[svc.id] || ''"
-            :options="serviceTargetOptions"
-            style="width: 136px; flex-shrink: 0"
-            @update:value="v => setServiceTarget(svc.id, v)"
-          />
+          <div class="svc-desc">{{ svc.desc }}</div>
         </div>
       </div>
     </div>
@@ -939,16 +939,16 @@ onActivated(() => { loadRouting() })
 .preset-desc { font-size: 11.5px; color: var(--native-muted); line-height: 1.45; }
 
 /* Service preset compact cards with inline NSelect */
-.svc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(290px, 1fr)); gap: 8px; }
+.svc-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 8px; }
 .svc-card {
   padding: 8px 11px; border-radius: 8px;
   border: 1px solid var(--native-border); background: var(--native-surface-subtle);
-  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  display: flex; flex-direction: column; gap: 4px;
 }
 .svc-card.assigned { border-color: rgba(0, 122, 255, 0.45); background: var(--native-accent-soft); }
-.svc-info { min-width: 0; flex: 1; }
-.svc-name { font-weight: 700; font-size: 12.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.svc-desc { font-size: 11px; color: var(--native-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; margin-top: 1px; }
+.svc-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.svc-name { font-weight: 700; font-size: 12.5px; min-width: 0; flex: 1; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.svc-desc { font-size: 11.5px; line-height: 1.4; color: var(--native-muted); word-break: break-word; }
 
 .geo-bar { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .probe-result { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
@@ -965,7 +965,7 @@ onActivated(() => { loadRouting() })
 .rule-table { display: flex; flex-direction: column; gap: 6px; }
 .rule-row {
   display: grid;
-  grid-template-columns: 18px 38px 108px minmax(110px, 165px) auto minmax(60px, 1fr) 56px;
+  grid-template-columns: 18px 38px 104px minmax(200px, 1.5fr) auto minmax(180px, 1.4fr) 56px;
   align-items: center;
   gap: 8px;
   padding: 7px 10px;
@@ -989,12 +989,12 @@ onActivated(() => { loadRouting() })
 .drag-handle:hover { opacity: 1; color: var(--native-accent); }
 .col-switch { display: flex; align-items: center; }
 .col-type { display: flex; align-items: center; overflow: hidden; }
-.col-val { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.col-val { font-weight: 600; word-break: break-all; line-height: 1.35; }
 .col-targets {
   display: flex; align-items: center; gap: 4px; white-space: nowrap;
   overflow: hidden; max-width: 310px;
 }
-.col-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; }
+.col-note { font-size: 12px; line-height: 1.4; word-break: break-word; }
 .col-ops { display: flex; align-items: center; justify-content: flex-end; gap: 2px; }
 
 /* Fixed-size Modal Body (prevents height jumping across types & modes) */

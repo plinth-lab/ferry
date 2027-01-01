@@ -359,7 +359,7 @@ fun ScanScreen(
                                         onClick = {
                                             scope.launch {
                                                 FerryRepository.pushClipboardToDesktop(res)
-                                                    .onSuccess { onToast("已推送到电脑剪切板") }
+                                                    .onSuccess { onToast("已推送到设备剪切板") }
                                                     .onFailure { onToast("推送失败: ${it.message}") }
                                             }
                                             nonUrlResult = null
@@ -368,7 +368,7 @@ fun ScanScreen(
                                     ) {
                                         Icon(Icons.AutoMirrored.Rounded.Send, null, modifier = Modifier.size(16.dp))
                                         Spacer(Modifier.width(4.dp))
-                                        Text("推给电脑")
+                                        Text("推给设备")
                                     }
                                 }
                             }
@@ -380,7 +380,7 @@ fun ScanScreen(
                         color = Color.Black.copy(alpha = 0.58f),
                     ) {
                         Text(
-                            text = "配对码秒连电脑 · 网页直跳浏览器 · 文本一键复制",
+                            text = "配对码秒连设备 · 网页直跳浏览器 · 文本一键复制",
                             color = Color.White.copy(alpha = 0.9f),
                             style = MaterialTheme.typography.labelSmall,
                             modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp),

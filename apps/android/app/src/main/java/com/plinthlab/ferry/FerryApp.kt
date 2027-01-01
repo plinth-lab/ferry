@@ -19,6 +19,9 @@ data class PairedHost(
     val groupName: String = "我的设备",
     val isPersonal: Boolean = true,
     val clipboardEnabled: Boolean = false,
+    val allowConfigSync: Boolean = true,
+    val groupIds: List<String> = listOf("personal"),
+    val groupNames: List<String> = listOf("我的设备"),
 )
 
 class FerryApp : Application() {
@@ -143,6 +146,27 @@ class FerryPrefs(context: Context) {
                             groupName = o.optString("group_name", "我的设备"),
                             isPersonal = o.optBoolean("is_personal", true),
                             clipboardEnabled = o.optBoolean("clipboard_enabled", false),
+                            allowConfigSync = o.optBoolean("allow_config_sync", o.optBoolean("is_personal", true)),
+                            groupIds = buildList {
+                                val ga = o.optJSONArray("group_ids")
+                                if (ga != null) {
+                                    for (j in 0 until ga.length()) {
+                                        val v = ga.optString(j)
+                                        if (v.isNotBlank()) add(v)
+                                    }
+                                }
+                                if (isEmpty()) add(o.optString("group_id", "personal"))
+                            },
+                            groupNames = buildList {
+                                val ga = o.optJSONArray("group_names")
+                                if (ga != null) {
+                                    for (j in 0 until ga.length()) {
+                                        val v = ga.optString(j)
+                                        if (v.isNotBlank()) add(v)
+                                    }
+                                }
+                                if (isEmpty()) add(o.optString("group_name", "我的设备"))
+                            },
                         )
                     )
                 }
@@ -178,6 +202,9 @@ class FerryPrefs(context: Context) {
                     put("group_name", h.groupName)
                     put("is_personal", h.isPersonal)
                     put("clipboard_enabled", h.clipboardEnabled)
+                    put("allow_config_sync", h.allowConfigSync)
+                    put("group_ids", JSONArray(h.groupIds))
+                    put("group_names", JSONArray(h.groupNames))
                 }
             )
         }

@@ -72,6 +72,7 @@ import androidx.compose.ui.unit.dp
 import com.plinthlab.ferry.core.AppInspector
 import com.plinthlab.ferry.core.AppItemSummary
 import com.plinthlab.ferry.core.DeviceDiagnostics
+import com.plinthlab.ferry.core.DualStackEgressIpResult
 import com.plinthlab.ferry.core.EgressIpResult
 import com.plinthlab.ferry.core.FerryRepository
 import com.plinthlab.ferry.core.FerryUiState
@@ -125,7 +126,7 @@ fun ToolsScreen(
 
     // Utility state
     var deviceDiag by remember { mutableStateOf<DeviceDiagnostics?>(null) }
-    var egressIp by remember { mutableStateOf<EgressIpResult?>(null) }
+    var egressIp by remember { mutableStateOf<DualStackEgressIpResult?>(null) }
     var probingEgress by remember { mutableStateOf(false) }
     var probeHost by remember { mutableStateOf("www.google.com") }
     var probeResult by remember { mutableStateOf<NetworkProbeResult?>(null) }
@@ -154,9 +155,23 @@ fun ToolsScreen(
         deviceDiag = AppInspector.loadDeviceDiagnostics(context)
     }
 
+    fun triggerDualStackProbe() {
+        if (probingEgress) return
+        probingEgress = true
+        scope.launch {
+            AppInspector.probeDualStackEgressIp()
+                .onSuccess { egressIp = it }
+                .onFailure { onToast("检测失败: ${it.message}") }
+            probingEgress = false
+        }
+    }
+
     LaunchedEffect(subTab) {
         if (subTab == 1 && localApks.isEmpty()) reloadLocalApks()
-        if (subTab == 2 && deviceDiag == null) deviceDiag = AppInspector.loadDeviceDiagnostics(context)
+        if (subTab == 2) {
+            if (deviceDiag == null) deviceDiag = AppInspector.loadDeviceDiagnostics(context)
+            if (egressIp == null && !probingEgress) triggerDualStackProbe()
+        }
     }
 
     val filteredApps = remember(apps, appQuery, filterMode, sortMode) {
@@ -260,7 +275,7 @@ fun ToolsScreen(
                             OutlinedTextField(
                                 value = appQuery,
                                 onValueChange = { appQuery = it },
-                                placeholder = { Text("搜索应用名或包名...") },
+                                placeholder = { Text("搜索应用或包名", maxLines = 1) },
                                 leadingIcon = { Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp)) },
                                 trailingIcon = {
                                     if (appQuery.isNotEmpty()) {
@@ -290,31 +305,43 @@ fun ToolsScreen(
                                 }
                             }
 
-                            // Sort Bar & Count
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
+                            // Sort Bar & Count (2 clean non-wrapping rows, never squished vertically)
+                            Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                                 val totalBytes = remember(filteredApps) { filteredApps.sumOf { it.totalApkSize } }
                                 Text(
-                                    text = "共 ${filteredApps.size} 个 · 占用 ${fmtToolBytes(totalBytes)}",
+                                    text = "共 ${filteredApps.size} 个应用 · 占用 ${fmtToolBytes(totalBytes)}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
                                 )
-                                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .horizontalScroll(rememberScrollState()),
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = "排序：",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false,
+                                    )
                                     AppSortMode.entries.forEach { s ->
                                         val active = sortMode == s
                                         Text(
                                             text = s.label,
                                             style = MaterialTheme.typography.labelSmall,
-                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
+                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                             color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
+                                            softWrap = false,
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .background(if (active) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f) else Color.Transparent)
+                                                .clip(RoundedCornerShape(7.dp))
+                                                .background(if (active) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.5f))
                                                 .clickable { sortMode = s }
-                                                .padding(horizontal = 7.dp, vertical = 3.dp),
+                                                .padding(horizontal = 9.dp, vertical = 4.dp),
                                         )
                                     }
                                 }
@@ -569,23 +596,14 @@ fun ToolsScreen(
                                             Spacer(Modifier.width(4.dp))
                                             Text("分享", style = MaterialTheme.typography.labelSmall)
                                         }
-                                        if (state.paired) {
-                                            FilledTonalButton(
-                                                onClick = {
-                                                    scope.launch {
-                                                        val mime = if (entry.isBundle) "application/zip" else "application/vnd.android.package-archive"
-                                                        FerryRepository.uploadFileToDesktop(entry.file, entry.fileName, mime)
-                                                            .onSuccess { onToast("已发送到电脑：${entry.fileName}") }
-                                                            .onFailure { onToast("发送失败: ${it.message}") }
-                                                    }
-                                                },
-                                                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
-                                                shape = RoundedCornerShape(9.dp),
-                                            ) {
-                                                Icon(Icons.Rounded.LaptopMac, null, modifier = Modifier.size(14.dp))
-                                                Spacer(Modifier.width(4.dp))
-                                                Text("传电脑", style = MaterialTheme.typography.labelSmall)
-                                            }
+                                        FilledTonalButton(
+                                            onClick = { pendingSendApk = entry },
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                                            shape = RoundedCornerShape(9.dp),
+                                        ) {
+                                            Icon(Icons.Rounded.LaptopMac, null, modifier = Modifier.size(14.dp))
+                                            Spacer(Modifier.width(4.dp))
+                                            Text("发送", style = MaterialTheme.typography.labelSmall)
                                         }
                                         Spacer(Modifier.weight(1f))
                                         IconButton(
@@ -639,56 +657,93 @@ fun ToolsScreen(
                                     }
                                     FilledTonalButton(
                                         enabled = !probingEgress,
-                                        onClick = {
-                                            probingEgress = true
-                                            scope.launch {
-                                                AppInspector.probePublicEgressIp()
-                                                    .onSuccess { egressIp = it }
-                                                    .onFailure { onToast("检测失败: ${it.message}") }
-                                                probingEgress = false
-                                            }
-                                        },
+                                        onClick = { triggerDualStackProbe() },
                                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                         shape = RoundedCornerShape(10.dp),
                                     ) {
                                         if (probingEgress) {
                                             CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
                                         } else {
-                                            Text("立即检测", style = MaterialTheme.typography.labelMedium)
+                                            Text("重新检测", style = MaterialTheme.typography.labelMedium)
                                         }
                                     }
                                 }
 
                                 val res = egressIp
                                 if (res != null) {
-                                    Surface(
-                                        shape = RoundedCornerShape(12.dp),
-                                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                                        modifier = Modifier.fillMaxWidth().clickable {
-                                            FerryRepository.copyToAndroidClipboard(res.ip)
-                                            onToast("已复制出口 IP：${res.ip}")
-                                        },
-                                    ) {
-                                        Column(modifier = Modifier.padding(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth(),
-                                                horizontalArrangement = Arrangement.SpaceBetween,
-                                                verticalAlignment = Alignment.CenterVertically,
-                                            ) {
-                                                Text(
-                                                    text = res.ip,
-                                                    style = MaterialTheme.typography.titleMedium.copy(fontFamily = FontFamily.Monospace),
-                                                    color = MaterialTheme.colorScheme.primary,
-                                                )
-                                                DetailPill("${res.latencyMs} ms", FerryGreen)
+                                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        // IPv4 Card
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                                            modifier = Modifier.fillMaxWidth().clickable(enabled = res.ipv4 != null) {
+                                                res.ipv4?.let { v4 ->
+                                                    FerryRepository.copyToAndroidClipboard(v4.ip)
+                                                    onToast("已复制 IPv4：${v4.ip}")
+                                                }
+                                            },
+                                        ) {
+                                            Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                        DetailPill("IPv4", MaterialTheme.colorScheme.primary)
+                                                        Text(
+                                                            text = res.ipv4?.ip ?: "无 IPv4 出口",
+                                                            style = MaterialTheme.typography.titleSmall.copy(fontFamily = FontFamily.Monospace),
+                                                            color = if (res.ipv4 != null) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        )
+                                                    }
+                                                    res.ipv4?.let { DetailPill("${it.latencyMs} ms", FerryGreen) }
+                                                }
+                                                res.ipv4?.let { v4 ->
+                                                    Text("${v4.location} · ${v4.isp}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                }
                                             }
-                                            Text("归属地：${res.location}", style = MaterialTheme.typography.bodySmall)
-                                            Text("运营商：${res.isp} (源: ${res.source})", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+
+                                        // IPv6 Card
+                                        Surface(
+                                            shape = RoundedCornerShape(12.dp),
+                                            color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                                            modifier = Modifier.fillMaxWidth().clickable(enabled = res.ipv6 != null) {
+                                                res.ipv6?.let { v6 ->
+                                                    FerryRepository.copyToAndroidClipboard(v6.ip)
+                                                    onToast("已复制 IPv6：${v6.ip}")
+                                                }
+                                            },
+                                        ) {
+                                            Column(modifier = Modifier.padding(11.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                ) {
+                                                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                        DetailPill("IPv6", FerryGreen)
+                                                        Text(
+                                                            text = res.ipv6?.ip ?: "当前网络未分配 IPv6",
+                                                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = FontFamily.Monospace),
+                                                            color = if (res.ipv6 != null) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f, fill = false),
+                                                        )
+                                                    }
+                                                    res.ipv6?.let { DetailPill("${it.latencyMs} ms", FerryGreen) }
+                                                }
+                                                res.ipv6?.let { v6 ->
+                                                    Text("${v6.location} · ${v6.isp}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                                }
+                                            }
                                         }
                                     }
                                 } else {
                                     Text(
-                                        text = "点击检测公网出口 IP 与归属地",
+                                        text = if (probingEgress) "正在并发检测 IPv4 与 IPv6 出口..." else "点击检测双栈公网出口 IP 与归属地",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )

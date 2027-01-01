@@ -349,7 +349,7 @@ fun SettingsScreen(
         item {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    text = "云同步与设备",
+                    text = "云同步",
                     style = MaterialTheme.typography.labelMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(horizontal = 4.dp),
@@ -364,16 +364,7 @@ fun SettingsScreen(
                         onClick = { cloudSyncSheet = true },
                     )
 
-                    InsetDivider()
 
-                    SettingsActionRow(
-                        icon = Icons.Rounded.LaptopMac,
-                        title = "电脑端配对",
-                        subtitle = if (state.paired) "${state.hostName.ifBlank { state.hostIp }} (${state.hostIp})" else "扫码连接电脑端 Ferry",
-                        badge = if (state.paired) (if (state.desktopOnline) "在线" else "离线") else "去扫码",
-                        badgeColor = if (state.paired && state.desktopOnline) FerryGreen else MaterialTheme.colorScheme.onSurfaceVariant,
-                        onClick = onOpenScan,
-                    )
                 }
             }
         }
@@ -391,9 +382,9 @@ fun SettingsScreen(
                     SettingsActionRow(
                         icon = Icons.Rounded.Security,
                         title = "本机抓包 CA 证书",
-                        subtitle = "用于本机自抓包解密 HTTPS",
-                        badge = "安装",
-                        badgeColor = MaterialTheme.colorScheme.primary,
+                        subtitle = if (state.localCaInstalled) "系统信任库已检测到本机根证书" else "用于本机自抓包解密 HTTPS（未检测到）",
+                        badge = if (state.localCaInstalled) "已安装" else "未安装",
+                        badgeColor = if (state.localCaInstalled) FerryGreen else FerryAmberDeep,
                         onClick = {
                             scope.launch {
                                 val pem = FerryRepository.getLocalMitmCACertPEM()

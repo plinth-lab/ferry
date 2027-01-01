@@ -89,6 +89,11 @@ func (a *App) startup(ctx context.Context) {
 			a.forceQuit.Store(true)
 			wailsruntime.Quit(a.ctx)
 		},
+		OnVisibility: func(visible bool) {
+			if a.ctx != nil {
+				wailsruntime.EventsEmit(a.ctx, "ferry:visibility", visible)
+			}
+		},
 	})
 }
 
@@ -127,6 +132,7 @@ func (a *App) ShowWindow() {
 	wailsruntime.WindowShow(a.ctx)
 	wailsruntime.WindowUnminimise(a.ctx)
 	tray.ActivateApp()
+	wailsruntime.EventsEmit(a.ctx, "ferry:visibility", true)
 }
 
 func (a *App) QuitApp() {

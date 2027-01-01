@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.IBinder
 import androidx.core.app.NotificationCompat
 import com.plinthlab.ferry.MainActivity
+import com.plinthlab.ferry.QuickChatActivity
 import com.plinthlab.ferry.R
 import com.plinthlab.ferry.core.FerryRepository
 import com.plinthlab.ferry.core.LocalPendingOffer
@@ -69,6 +70,14 @@ class FerryConnectService : Service() {
             },
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
+        val quickChatIntent = PendingIntent.getActivity(
+            this,
+            104,
+            Intent(this, QuickChatActivity::class.java).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+        )
         val stopIntent = PendingIntent.getService(
             this,
             102,
@@ -91,6 +100,7 @@ class FerryConnectService : Service() {
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)
             .setContentIntent(openIntent)
+            .addAction(0, "快捷消息", quickChatIntent)
             .addAction(0, "关闭保活", stopIntent)
             .build()
     }

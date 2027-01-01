@@ -383,7 +383,7 @@ onActivated(loadStatus)
             </div>
             <div class="field">
               <label>端到端加密主口令（仅存本地）</label>
-              <NInput v-model:value="cfg.passphrase" size="small" type="password" show-password-on="click" placeholder="各设备填写一致即可解密" />
+              <NInput v-model:value="cfg.passphrase" size="small" type="password" show-password-on="click" placeholder="多端一致即可解密" />
             </div>
           </div>
 

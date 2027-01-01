@@ -473,6 +473,28 @@ func (m *Manager) UploadOfferFile(offerID, uploadToken, origName, mimeType strin
 
 	m.mu.Lock()
 	m.files = append([]TransferFile{item}, m.files...)
+	msgGroup := of.FromGroupID
+	if msgGroup == "" {
+		msgGroup = NearbyTempGroupID
+	}
+	fileMsg := m.appendFileMessageLocked(
+		msgGroup,
+		of.FromDeviceID,
+		of.FromDeviceName,
+		of.ID,
+		"downloaded",
+		"received",
+		of.Encrypted,
+		[]MessageFileRef{{
+			FileID:       item.ID,
+			Name:         item.Name,
+			Size:         item.Size,
+			MimeType:     item.MimeType,
+			LocalPath:    item.StoredPath,
+			ExistsOnDisk: true,
+		}},
+	)
+	_ = fileMsg
 	if len(m.files) > 200 {
 		m.files = m.files[:200]
 	}

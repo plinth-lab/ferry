@@ -154,12 +154,13 @@ func (s *Server) handleConnectGroups(w http.ResponseWriter, r *http.Request) {
 	case http.MethodPost:
 		var req struct {
 			Name string `json:"name"`
+			Note string `json:"note"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		g, err := s.connect.CreateGroup(req.Name)
+		g, err := s.connect.CreateGroupWithNote(req.Name, req.Note)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -183,20 +184,30 @@ func (s *Server) handleConnectGroupAction(w http.ResponseWriter, r *http.Request
 	switch r.Method {
 	case http.MethodPost, http.MethodPatch:
 		var req struct {
-			Name             *string `json:"name"`
-			ClipboardEnabled *bool   `json:"clipboard_enabled"`
-			AutoClipboard    *bool   `json:"auto_clipboard"`
-			AutoAcceptFiles  *bool   `json:"auto_accept_files"`
-			RotateCode       bool    `json:"rotate_code"`
+			Name             *string   `json:"name"`
+			Note             *string   `json:"note"`
+			ClipboardEnabled *bool     `json:"clipboard_enabled"`
+			AutoClipboard    *bool     `json:"auto_clipboard"`
+			AutoAcceptFiles  *bool     `json:"auto_accept_files"`
+			AllowConfigSync  *bool     `json:"allow_config_sync"`
+			MemberIDs        *[]string `json:"member_ids"`
+			RotateCode       bool      `json:"rotate_code"`
 		}
 		if err := decodeJSON(r, &req); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		g, err := s.connect.UpdateGroup(id, req.Name, req.ClipboardEnabled, req.AutoClipboard, req.AutoAcceptFiles, req.RotateCode)
+		g, err := s.connect.UpdateGroupFull(id, req.Name, req.Note, req.ClipboardEnabled, req.AutoClipboard, req.AutoAcceptFiles, req.AllowConfigSync, req.RotateCode)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
+		}
+		if req.MemberIDs != nil {
+			g, err = s.connect.SetGroupMembers(id, *req.MemberIDs)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "group": g, "connect": s.connect.Status()})
 	case http.MethodDelete:
@@ -682,5 +693,40 @@ func (s *Server) handleConnectPendingAction(w http.ResponseWriter, r *http.Reque
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "status": s.connect.Status()})
 	default:
 		writeError(w, http.StatusNotFound, "not found")
+	}
+}
+
+
+func (s *Server) handleConnectMessages(w http.ResponseWriter, r *http.Request) {
+	if s.connect == nil {
+		writeError(w, http.StatusServiceUnavailable, "connect manager unavailable")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		gid := strings.TrimSpace(r.URL.Query().Get("group_id"))
+		writeJSON(w, http.StatusOK, map[string]any{"messages": s.connect.ListMessages(gid)})
+	case http.MethodPost:
+		var req struct {
+			GroupID       string `json:"group_id"`
+			Text          string `json:"text"`
+			SyncClipboard bool   `json:"sync_clipboard"`
+		}
+		if err := decodeJSON(r, &req); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		msg, err := s.connect.SendChatText(req.GroupID, req.Text, "host", s.connect.Status().DeviceName, req.SyncClipboard, req.SyncClipboard)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "message": msg})
+	case http.MethodDelete:
+		gid := strings.TrimSpace(r.URL.Query().Get("group_id"))
+		s.connect.ClearMessages(gid)
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+	default:
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
 	}
 }

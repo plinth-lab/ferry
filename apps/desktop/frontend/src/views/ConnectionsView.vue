@@ -133,7 +133,7 @@ onUnmounted(stopPoll)
       </div>
 
       <div class="row-gap">
-        <NInput v-model:value="filter" size="small" clearable placeholder="过滤域名、进程、规则或出口..." style="width: 240px">
+        <NInput v-model:value="filter" size="small" clearable placeholder="搜索域名 / 进程 / 规则" style="width: 240px">
           <template #prefix><Search :size="14" /></template>
         </NInput>
         <NButton size="small" secondary @click="paused = !paused">

@@ -278,3 +278,87 @@ func TestTwoPhaseBatchOfferAndEncryptedTransfer(t *testing.T) {
 		}
 	}
 }
+
+
+func TestManyToManyGroupsAndChatMessages(t *testing.T) {
+	dir := t.TempDir()
+	st, err := config.OpenStore(dir)
+	if err != nil {
+		t.Fatalf("NewStore: %v", err)
+	}
+	mgr, err := NewManager(st, nil)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	// Pair one friend device into personal group
+	dev, err := mgr.PairDeviceWithMeta(mgr.Status().PairPIN, "", "vivo V2057A", "fp-vivo-1", "Android", 19095, "Ferry/Android", "192.168.31.133")
+	if err != nil {
+		t.Fatalf("PairDevice: %v", err)
+	}
+
+	// Create a second group with note
+	gTest, err := mgr.CreateGroupWithNote("测试机群", "QA专用")
+	if err != nil {
+		t.Fatalf("CreateGroupWithNote: %v", err)
+	}
+	if gTest.Note != "QA专用" || len(gTest.GroupKey) < 32 || gTest.KeyVersion != 1 {
+		t.Fatalf("unexpected group metadata: %+v", gTest)
+	}
+
+	// Add same device into second group (many-to-many)
+	if err := mgr.AddDeviceToGroup(dev.ID, gTest.ID); err != nil {
+		t.Fatalf("AddDeviceToGroup: %v", err)
+	}
+	stNow := mgr.Status()
+	foundDev := false
+	for _, d := range stNow.Devices {
+		if d.ID == dev.ID {
+			foundDev = true
+			if len(d.GroupIDs) != 2 {
+				t.Fatalf("expected device in 2 groups, got %v", d.GroupIDs)
+			}
+		}
+	}
+	if !foundDev {
+		t.Fatalf("paired device not found in status")
+	}
+
+	// HMAC group tag check
+	tag1 := computeGroupTag(gTest.GroupKey, "nonce123")
+	if len(tag1) != 16 || tag1 != computeGroupTag(gTest.GroupKey, "nonce123") {
+		t.Fatalf("unexpected HMAC tag: %q", tag1)
+	}
+
+	// Send chat message & clipboard message
+	clipOn := true
+	if _, err := mgr.UpdateGroup(PersonalGroupID, nil, &clipOn, nil, nil, false); err != nil {
+		t.Fatalf("enable personal clipboard: %v", err)
+	}
+	if _, err := mgr.SendChatText(PersonalGroupID, "hello ferry chat", "host", "Mac", true, false); err != nil {
+		t.Fatalf("SendChatText personal: %v", err)
+	}
+	if _, err := mgr.SendChatText(gTest.ID, "qa build ready", "host", "Mac", false, false); err != nil {
+		t.Fatalf("SendChatText qa: %v", err)
+	}
+	pMsgs := mgr.ListMessages(PersonalGroupID)
+	qMsgs := mgr.ListMessages(gTest.ID)
+	if len(pMsgs) != 1 || pMsgs[0].Kind != "clipboard" {
+		t.Fatalf("expected 1 clipboard message in personal group, got %+v", pMsgs)
+	}
+	if len(qMsgs) != 1 || qMsgs[0].Kind != "text" {
+		t.Fatalf("expected 1 text message in qa group, got %+v", qMsgs)
+	}
+
+	// Removing member rotates GroupKey & increments KeyVersion
+	if err := mgr.RemoveDeviceFromGroup(dev.ID, gTest.ID); err != nil {
+		t.Fatalf("RemoveDeviceFromGroup: %v", err)
+	}
+	for _, g := range mgr.Status().Groups {
+		if g.ID == gTest.ID {
+			if g.KeyVersion != 2 || g.DeviceCount != 0 {
+				t.Fatalf("expected key rotation v2 & 0 members, got %+v", g)
+			}
+		}
+	}
+}

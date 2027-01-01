@@ -108,6 +108,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             var activeTab by remember { activeTabState }
             var showScanner by remember { mutableStateOf(false) }
+            var inConnectChatRoom by remember { mutableStateOf(false) }
             // Keep tabs alive once visited so switching tabs is 0ms instant without rebuilding trees
             var visitedTabs by remember { mutableStateOf(setOf(0)) }
             LaunchedEffect(activeTab) {
@@ -136,7 +137,7 @@ class MainActivity : ComponentActivity() {
                         modifier = Modifier.fillMaxSize(),
                         snackbarHost = { SnackbarHost(snackbarHostState) },
                         bottomBar = {
-                            NavigationBar(
+                            if (!(activeTab == 2 && inConnectChatRoom)) NavigationBar(
                                 containerColor = MaterialTheme.colorScheme.surface,
                                 tonalElevation = 0.dp,
                             ) {
@@ -234,7 +235,7 @@ class MainActivity : ComponentActivity() {
                                     ConnectScreen(
                                         state = state,
                                         onOpenScanTab = { showScanner = true },
-                                        onOpenToolsApps = { activeTab = 3 },
+                                        onChatRoomActiveChange = { inConnectChatRoom = it },
                                         onToast = { showToast(it) },
                                     )
                                 }

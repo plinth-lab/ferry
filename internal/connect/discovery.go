@@ -26,25 +26,28 @@ const (
 	nearbyTTLSec       = 45
 )
 
-// NearbyPeer represents a discoverable public Ferry peer on the same LAN.
+// NearbyPeer represents a discoverable LAN Ferry peer (public or matched via GroupKey HMAC).
 type NearbyPeer struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Platform   string `json:"platform"`
-	IP         string `json:"ip"`
-	Port       int    `json:"port"`
-	Visibility string `json:"visibility"`
-	LastSeen   int64  `json:"last_seen"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name"`
+	Platform      string   `json:"platform"`
+	IP            string   `json:"ip"`
+	Port          int      `json:"port"`
+	Visibility    string   `json:"visibility"`
+	MatchedGroups []string `json:"matched_groups,omitempty"`
+	LastSeen      int64    `json:"last_seen"`
 }
 
 type lanPacket struct {
-	Magic      string `json:"magic"`
-	Type       string `json:"type"` // "probe" | "beacon"
-	ID         string `json:"id,omitempty"`
-	Name       string `json:"name,omitempty"`
-	Platform   string `json:"platform,omitempty"`
-	Port       int    `json:"port,omitempty"`
-	Visibility string `json:"visibility,omitempty"`
+	Magic      string   `json:"magic"`
+	Type       string   `json:"type"` // "probe" | "beacon"
+	ID         string   `json:"id,omitempty"`
+	Name       string   `json:"name,omitempty"`
+	Platform   string   `json:"platform,omitempty"`
+	Port       int      `json:"port,omitempty"`
+	Visibility string   `json:"visibility,omitempty"`
+	Nonce      string   `json:"nonce,omitempty"`
+	GroupTags  []string `json:"group_tags,omitempty"`
 }
 
 func currentPlatformLabel() string {
@@ -101,8 +104,15 @@ func (m *Manager) buildBeaconBytes() []byte {
 	if port <= 0 {
 		port = config.DefaultConnectPort
 	}
+	nonce := randomHex(6)
 	m.mu.RLock()
 	selfID := m.selfID
+	tags := make([]string, 0, len(m.groups))
+	for _, g := range m.groups {
+		if t := computeGroupTag(g.GroupKey, nonce); t != "" {
+			tags = append(tags, t)
+		}
+	}
 	m.mu.RUnlock()
 	pkt := lanPacket{
 		Magic:      discoveryMagic,
@@ -112,6 +122,8 @@ func (m *Manager) buildBeaconBytes() []byte {
 		Platform:   currentPlatformLabel(),
 		Port:       port,
 		Visibility: m.effectiveVisibility(st),
+		Nonce:      nonce,
+		GroupTags:  tags,
 	}
 	raw, _ := json.Marshal(pkt)
 	return raw
@@ -148,7 +160,7 @@ func (m *Manager) discoveryLoop(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-tk.C:
-				if m.effectiveVisibility(m.store.Get()) == "nearby" {
+				if m.effectiveVisibility(m.store.Get()) != "hidden" {
 					m.broadcastUDP(conn, m.buildBeaconBytes())
 				}
 				m.pruneNearbyPeers()
@@ -175,11 +187,11 @@ func (m *Manager) discoveryLoop(ctx context.Context) {
 		}
 		switch pkt.Type {
 		case discoveryProbeType:
-			if m.effectiveVisibility(m.store.Get()) == "nearby" {
+			if m.effectiveVisibility(m.store.Get()) != "hidden" {
 				_, _ = conn.WriteToUDP(m.buildBeaconBytes(), remote)
 			}
 		case discoveryBeacon:
-			if pkt.Visibility != "nearby" || pkt.Port <= 0 || pkt.Port > 65535 {
+			if pkt.Visibility == "hidden" || pkt.Port <= 0 || pkt.Port > 65535 {
 				continue
 			}
 			m.mu.Lock()
@@ -188,6 +200,7 @@ func (m *Manager) discoveryLoop(ctx context.Context) {
 				continue
 			}
 			ip := remote.IP.String()
+			nowSec := time.Now().Unix()
 			peerID := pkt.ID
 			if peerID == "" {
 				peerID = "lan-" + ip
@@ -200,19 +213,56 @@ func (m *Manager) discoveryLoop(ctx context.Context) {
 			if plat == "" {
 				plat = "Ferry"
 			}
-			if m.nearbyPeers == nil {
-				m.nearbyPeers = make(map[string]*NearbyPeer)
+			// Verify HMAC group tags against our local GroupKeys
+			var matchedGroups []string
+			if pkt.Nonce != "" && len(pkt.GroupTags) > 0 {
+				tagSet := make(map[string]bool, len(pkt.GroupTags))
+				for _, t := range pkt.GroupTags {
+					tagSet[t] = true
+				}
+				for _, g := range m.groups {
+					if exp := computeGroupTag(g.GroupKey, pkt.Nonce); exp != "" && tagSet[exp] {
+						matchedGroups = append(matchedGroups, g.ID)
+					}
+				}
 			}
-			m.nearbyPeers[peerID] = &NearbyPeer{
-				ID:         peerID,
-				Name:       name,
-				Platform:   plat,
-				IP:         ip,
-				Port:       pkt.Port,
-				Visibility: "nearby",
-				LastSeen:   time.Now().Unix(),
+			// Auto-heal paired device IP & online status on Wi-Fi subnet drift!
+			ipHealed := false
+			for _, dev := range m.devices {
+				matchByID := pkt.ID != "" && (dev.Fingerprint == pkt.ID || dev.ID == pkt.ID)
+				matchByGroupAndName := len(matchedGroups) > 0 && strings.EqualFold(strings.TrimSpace(dev.Name), name)
+				if matchByID || matchByGroupAndName {
+					if dev.IP != ip || dev.Port != pkt.Port {
+						dev.IP = ip
+						dev.Port = pkt.Port
+						ipHealed = true
+					}
+					dev.LastSeen = nowSec
+					dev.Online = true
+				}
+			}
+			if ipHealed {
+				m.saveStateLocked()
+			}
+			if pkt.Visibility == "nearby" || len(matchedGroups) > 0 {
+				if m.nearbyPeers == nil {
+					m.nearbyPeers = make(map[string]*NearbyPeer)
+				}
+				m.nearbyPeers[peerID] = &NearbyPeer{
+					ID:            peerID,
+					Name:          name,
+					Platform:      plat,
+					IP:            ip,
+					Port:          pkt.Port,
+					Visibility:    pkt.Visibility,
+					MatchedGroups: matchedGroups,
+					LastSeen:      nowSec,
+				}
 			}
 			m.mu.Unlock()
+			if ipHealed {
+				m.BroadcastStatus()
+			}
 		}
 	}
 }

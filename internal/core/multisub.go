@@ -452,6 +452,34 @@ func mergeProfilesAndCustomGroups(inputs []ProfileInput, st config.Settings) (ma
 			baseGroups = append(baseGroups, gAny)
 		}
 
+		// Ensure primary main select group also exposes secondary subscription nodes at the tail
+		// so primary subscription nodes always appear first while all enabled nodes remain directly selectable.
+		if len(baseGroups) > 0 && len(inputs) > 1 {
+			if gm, ok := baseGroups[0].(map[string]any); ok {
+				gType, _ := gm["type"].(string)
+				if strings.EqualFold(gType, "select") {
+					gmCopy := cloneMapShallow(gm)
+					rawProxies, _ := gmCopy["proxies"].([]any)
+					merged := make([]any, 0, len(rawProxies)+len(nodePool))
+					seenMain := make(map[string]bool, len(rawProxies)+len(nodePool))
+					for _, x := range rawProxies {
+						if s, ok := x.(string); ok && s != "" && !seenMain[s] {
+							seenMain[s] = true
+							merged = append(merged, s)
+						}
+					}
+					for _, n := range nodePool {
+						if n.Name != "" && !seenMain[n.Name] {
+							seenMain[n.Name] = true
+							merged = append(merged, n.Name)
+						}
+					}
+					gmCopy["proxies"] = merged
+					baseGroups[0] = gmCopy
+				}
+			}
+		}
+
 		var finalGroups []any
 		if len(baseGroups) > 0 {
 			finalGroups = append(finalGroups, baseGroups[0])

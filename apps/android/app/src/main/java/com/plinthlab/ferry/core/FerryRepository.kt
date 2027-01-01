@@ -13,7 +13,13 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.plinthlab.ferry.FerryPrefs
 import com.plinthlab.ferry.PairedHost
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
+import com.plinthlab.ferry.connect.ChatMessageEntry
 import com.plinthlab.ferry.connect.ClipboardEntry
+import com.plinthlab.ferry.connect.parseChatMessagesArray
 import com.plinthlab.ferry.connect.ConnectClient
 import com.plinthlab.ferry.connect.DesktopInfo
 import com.plinthlab.ferry.connect.FerryConnectService
@@ -43,14 +49,30 @@ data class ProxyNodeItem(
     val name: String,
     val type: String,
     val delay: Int,
+    val profileName: String = "",
+    val isPrimarySub: Boolean = false,
 )
 
 data class ProxyGroupItem(
     val name: String,
     val type: String,
     val now: String,
+    val resolvedNow: String = "",
     val selectable: Boolean,
+    val isMain: Boolean = false,
     val nodes: List<ProxyNodeItem>,
+)
+
+data class LocalGroupSummary(
+    val id: String,
+    val name: String,
+    val note: String = "",
+    val isPersonal: Boolean = false,
+    val clipboardEnabled: Boolean = false,
+    val autoAcceptFiles: Boolean = false,
+    val allowConfigSync: Boolean = false,
+    val deviceCount: Int = 0,
+    val onlineCount: Int = 0,
 )
 
 data class ProfileSummary(
@@ -289,8 +311,13 @@ data class FerryUiState(
     val customGroups: List<CustomGroupItem> = emptyList(),
     val customRoutes: List<RouteRuleItem> = emptyList(),
     val servicePresets: List<ServicePresetItem> = emptyList(),
+    val defaultGroupName: String = "",
+    val mainNow: String = "",
+    val mainResolved: String = "",
+    val allNodes: List<ProxyNodeItem> = emptyList(),
     val groups: List<ProxyGroupItem> = emptyList(),
-    val selectedGroupName: String = "",
+    val selectedGroupName: String = "__ALL__",
+    val localCaInstalled: Boolean = false,
     val testingGroup: String = "",
     val lastError: String = "",
 
@@ -302,7 +329,12 @@ data class FerryUiState(
     // Desktop pairing & multi-peer connect
     val localDeviceName: String = "",
     val pairedHosts: List<PairedHost> = emptyList(),
+    val pairedHostOnlineMap: Map<String, Boolean> = emptyMap(),
     val activeHostId: String = "",
+    val localGroups: List<LocalGroupSummary> = emptyList(),
+    val activeChatGroupId: String = "personal",
+    val chatMessages: List<ChatMessageEntry> = emptyList(),
+    val groupLatestMessage: Map<String, ChatMessageEntry> = emptyMap(),
     val nearbyPeers: List<NearbyLanPeer> = emptyList(),
     val scanningNearby: Boolean = false,
     val paired: Boolean = false,
@@ -368,14 +400,20 @@ object FerryRepository {
                 autoStartOnBoot = prefs.autoStartOnBoot,
             )
         }
+        registerWifiAutoHealCallback()
         scope.launch {
             ensureCoreInitialized(null)
             initLocalReceiver()
             refreshCoreState()
+            refreshLocalCaStatus()
             if (prefs.isPaired()) {
                 refreshDesktopAll()
                 startSseLoop()
             }
+            // Proactive LAN discovery + Wi-Fi IP drift self-healing for paired hosts
+            scanNearbyPeers()
+            refreshAllPairedHostsStatus()
+            refreshChatMessages(_state.value.activeChatGroupId)
         }
     }
 
@@ -493,6 +531,24 @@ object FerryRepository {
             }
 
             val grpObj = JSONObject(Ferrycore.groupsJSON())
+            val defaultGroup = grpObj.optString("default_group")
+            val mainNow = grpObj.optString("main_now")
+            val mainResolved = grpObj.optString("main_resolved")
+            val allArr = grpObj.optJSONArray("all_nodes") ?: JSONArray()
+            val allNodes = buildList {
+                for (i in 0 until allArr.length()) {
+                    val n = allArr.optJSONObject(i) ?: continue
+                    add(
+                        ProxyNodeItem(
+                            name = n.optString("name"),
+                            type = n.optString("type"),
+                            delay = n.optInt("delay"),
+                            profileName = n.optString("profile_name"),
+                            isPrimarySub = n.optBoolean("is_primary_sub", false),
+                        )
+                    )
+                }
+            }
             val grpsArr = grpObj.optJSONArray("groups") ?: JSONArray()
             val grps = buildList {
                 for (i in 0 until grpsArr.length()) {
@@ -501,7 +557,15 @@ object FerryRepository {
                     val nodes = buildList {
                         for (j in 0 until nArr.length()) {
                             val n = nArr.getJSONObject(j)
-                            add(ProxyNodeItem(n.optString("name"), n.optString("type"), n.optInt("delay")))
+                            add(
+                                ProxyNodeItem(
+                                    name = n.optString("name"),
+                                    type = n.optString("type"),
+                                    delay = n.optInt("delay"),
+                                    profileName = n.optString("profile_name"),
+                                    isPrimarySub = n.optBoolean("is_primary_sub", false),
+                                )
+                            )
                         }
                     }
                     add(
@@ -509,7 +573,9 @@ object FerryRepository {
                             name = g.optString("name"),
                             type = g.optString("type"),
                             now = g.optString("now"),
+                            resolvedNow = g.optString("resolved_now"),
                             selectable = g.optBoolean("selectable", true),
+                            isMain = g.optBoolean("is_main", false),
                             nodes = nodes,
                         )
                     )
@@ -517,9 +583,14 @@ object FerryRepository {
             }
 
             _state.update { cur ->
-                val activeGrp = cur.selectedGroupName.takeIf { sel -> grps.any { it.name == sel } }
-                    ?: grps.firstOrNull { it.name.contains("选择") || it.name.equals("PROXY", true) }?.name
-                    ?: grps.firstOrNull()?.name.orEmpty()
+                val activeGrp = when {
+                    cur.selectedGroupName == "__ALL__" && allNodes.isNotEmpty() -> "__ALL__"
+                    cur.selectedGroupName.isNotBlank() && grps.any { it.name == cur.selectedGroupName } -> cur.selectedGroupName
+                    allNodes.isNotEmpty() -> "__ALL__"
+                    else -> grps.firstOrNull { it.isMain }?.name
+                        ?: grps.firstOrNull { it.name.contains("选择") || it.name.equals("PROXY", true) }?.name
+                        ?: grps.firstOrNull()?.name.orEmpty()
+                }
                 cur.copy(
                     coreVersion = stObj.optString("core_version", cur.coreVersion),
                     vpnRunning = stObj.optBoolean("running", cur.vpnRunning),
@@ -532,6 +603,10 @@ object FerryRepository {
                     customGroups = cGroups,
                     customRoutes = cRoutes,
                     servicePresets = svcs,
+                    defaultGroupName = defaultGroup,
+                    mainNow = mainNow,
+                    mainResolved = mainResolved,
+                    allNodes = allNodes,
                     groups = grps,
                     selectedGroupName = activeGrp,
                 )
@@ -928,6 +1003,35 @@ object FerryRepository {
     }
 
     // --- Desktop Sync (Preview + Merge/Overwrite) ---
+    suspend fun fetchSyncPreviewFromHost(host: PairedHost): Result<SyncPreviewInfo> = withContext(Dispatchers.IO) {
+        _state.update { it.copy(syncingBundle = true) }
+        try {
+            ensureCoreInitialized(null)
+            val bundle = connectClient.fetchSyncBundle(host.hostIp, host.hostPort, host.deviceToken)
+            val prev = JSONObject(Ferrycore.previewDesktopSyncBundle(bundle))
+            Result.success(
+                SyncPreviewInfo(
+                    rawBundle = bundle,
+                    hostName = prev.optString("host_name", host.name),
+                    remoteProfiles = prev.optInt("remote_profiles"),
+                    remoteRules = prev.optInt("remote_rules"),
+                    remoteGroups = prev.optInt("remote_groups"),
+                    remoteServices = prev.optInt("remote_services"),
+                    localProfiles = prev.optInt("local_profiles"),
+                    localRules = prev.optInt("local_rules"),
+                    localGroups = prev.optInt("local_groups"),
+                    localOnlyProfiles = prev.optInt("local_only_profs"),
+                    localOnlyRules = prev.optInt("local_only_rules"),
+                    localOnlyGroups = prev.optInt("local_only_groups"),
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            _state.update { it.copy(syncingBundle = false) }
+        }
+    }
+
     suspend fun fetchSyncPreview(): Result<SyncPreviewInfo> = withContext(Dispatchers.IO) {
         if (!prefs.isPaired()) return@withContext Result.failure(IllegalStateException("请先扫码配对电脑端 Ferry"))
         _state.update { it.copy(syncingBundle = true) }
@@ -1033,7 +1137,220 @@ object FerryRepository {
         }
         val list = merged.values.sortedBy { it.name.lowercase() }
         _state.update { it.copy(nearbyPeers = list, scanningNearby = false) }
+        if (list.isNotEmpty()) {
+            healPairedHostsWithNearbyPeers(list)
+        }
         list
+    }
+
+    /**
+     * Automatically heals Wi-Fi subnet IP drift for paired computers/devices:
+     * matches discovered LAN peers by persistent peer ID OR by verifying our stored deviceToken via /m/api/info.
+     */
+    private suspend fun healPairedHostsWithNearbyPeers(peers: List<NearbyLanPeer>) {
+        val currentHosts = prefs.loadPairedHosts().toMutableList()
+        if (currentHosts.isEmpty()) return
+        var anyChanged = false
+        var activeHealed = false
+        val onlineMap = _state.value.pairedHostOnlineMap.toMutableMap()
+
+        for (i in currentHosts.indices) {
+            val host = currentHosts[i]
+            // Fast path: if LAN discovery already saw the EXACT same peer.id at a new IP/port,
+            // probe that fresh LAN IP FIRST (<100ms) instead of waiting 6s for the stale subnet IP to time out!
+            val directPeerMatch = peers.firstOrNull { p ->
+                p.id.isNotBlank() && p.id == host.id && (p.ip != host.hostIp || p.port != host.hostPort)
+            }
+            if (directPeerMatch != null) {
+                val freshInfo = runCatching {
+                    connectClient.fetchInfo(directPeerMatch.ip, directPeerMatch.port, host.deviceToken)
+                }.getOrNull()
+                if (freshInfo != null) {
+                    val migrated = host.copy(
+                        id = freshInfo.hostId.ifBlank { directPeerMatch.id },
+                        name = freshInfo.hostName.ifBlank { directPeerMatch.name },
+                        hostIp = directPeerMatch.ip,
+                        hostPort = directPeerMatch.port,
+                        groupId = freshInfo.groupId,
+                        groupName = freshInfo.groupName,
+                        isPersonal = freshInfo.isPersonal,
+                        clipboardEnabled = freshInfo.clipboardEnabled,
+                        allowConfigSync = freshInfo.allowConfigSync,
+                        groupIds = freshInfo.groupIds.ifEmpty { host.groupIds },
+                        groupNames = freshInfo.groupNames.ifEmpty { host.groupNames },
+                    )
+                    val wasActive = (host.id == prefs.activeHostId || (host.hostIp == prefs.hostIp && host.hostPort == prefs.hostPort))
+                    currentHosts[i] = migrated
+                    onlineMap[migrated.id] = true
+                    anyChanged = true
+                    if (wasActive) {
+                        prefs.syncActiveHostMirror(migrated)
+                        activeHealed = true
+                    }
+                    continue
+                }
+            }
+
+            // Otherwise check if current IP already responds
+            val aliveNow = runCatching {
+                connectClient.fetchInfo(host.hostIp, host.hostPort, host.deviceToken)
+            }.getOrNull()
+            if (aliveNow != null) {
+                onlineMap[host.id] = true
+                val newId = aliveNow.hostId.ifBlank { host.id }
+                val updated = host.copy(
+                    id = newId,
+                    name = aliveNow.hostName.ifBlank { host.name },
+                    groupId = aliveNow.groupId,
+                    groupName = aliveNow.groupName,
+                    isPersonal = aliveNow.isPersonal,
+                    clipboardEnabled = aliveNow.clipboardEnabled,
+                    allowConfigSync = aliveNow.allowConfigSync,
+                    groupIds = aliveNow.groupIds.ifEmpty { host.groupIds },
+                    groupNames = aliveNow.groupNames.ifEmpty { host.groupNames },
+                )
+                if (updated != host) {
+                    if (host.id == prefs.activeHostId) {
+                        prefs.activeHostId = updated.id
+                        activeHealed = true
+                    }
+                    currentHosts[i] = updated
+                    onlineMap[updated.id] = true
+                    anyChanged = true
+                }
+                continue
+            }
+
+            // Current IP unreachable -> probe discovered LAN peers (prioritize ID or name match)
+            onlineMap[host.id] = false
+            val candidates = peers.sortedByDescending { p ->
+                when {
+                    p.id == host.id -> 3
+                    host.name.contains(p.name, ignoreCase = true) || p.name.contains(host.name, ignoreCase = true) -> 2
+                    else -> 1
+                }
+            }
+            for (cand in candidates) {
+                val info = runCatching {
+                    connectClient.fetchInfo(cand.ip, cand.port, host.deviceToken)
+                }.getOrNull() ?: continue
+                val newId = info.hostId.ifBlank { cand.id.ifBlank { host.id } }
+                val migrated = host.copy(
+                    id = newId,
+                    name = info.hostName.ifBlank { cand.name },
+                    hostIp = cand.ip,
+                    hostPort = cand.port,
+                    groupId = info.groupId,
+                    groupName = info.groupName,
+                    isPersonal = info.isPersonal,
+                    clipboardEnabled = info.clipboardEnabled,
+                    allowConfigSync = info.allowConfigSync,
+                    groupIds = info.groupIds.ifEmpty { host.groupIds },
+                    groupNames = info.groupNames.ifEmpty { host.groupNames },
+                )
+                val wasActive = (host.id == prefs.activeHostId || (host.hostIp == prefs.hostIp && host.hostPort == prefs.hostPort))
+                currentHosts[i] = migrated
+                onlineMap[migrated.id] = true
+                anyChanged = true
+                if (wasActive) {
+                    prefs.syncActiveHostMirror(migrated)
+                    activeHealed = true
+                }
+                break
+            }
+        }
+
+        if (anyChanged) {
+            prefs.savePairedHosts(currentHosts)
+            val active = currentHosts.firstOrNull { it.id == prefs.activeHostId } ?: currentHosts.firstOrNull()
+            if (active != null && activeHealed) prefs.syncActiveHostMirror(active)
+            _state.update {
+                it.copy(
+                    pairedHosts = currentHosts,
+                    pairedHostOnlineMap = onlineMap,
+                    activeHostId = active?.id ?: "",
+                    hostIp = active?.hostIp ?: it.hostIp,
+                    hostPort = active?.hostPort ?: it.hostPort,
+                    hostName = active?.name ?: it.hostName,
+                    desktopOnline = active?.let { h -> onlineMap[h.id] == true } ?: it.desktopOnline,
+                )
+            }
+            if (activeHealed) {
+                refreshDesktopAll()
+                startSseLoop()
+            }
+        } else {
+            _state.update { it.copy(pairedHostOnlineMap = onlineMap) }
+        }
+    }
+
+    suspend fun refreshAllPairedHostsStatus() = withContext(Dispatchers.IO) {
+        val hosts = prefs.loadPairedHosts()
+        if (hosts.isEmpty()) return@withContext
+        val onlineMap = _state.value.pairedHostOnlineMap.toMutableMap()
+        val updatedHosts = hosts.toMutableList()
+        var changed = false
+        for (i in hosts.indices) {
+            val h = hosts[i]
+            val info = runCatching { connectClient.fetchInfo(h.hostIp, h.hostPort, h.deviceToken) }.getOrNull()
+            onlineMap[h.id] = info != null
+            if (info != null) {
+                val u = h.copy(
+                    id = info.hostId.ifBlank { h.id },
+                    name = info.hostName.ifBlank { h.name },
+                    groupId = info.groupId,
+                    groupName = info.groupName,
+                    isPersonal = info.isPersonal,
+                    clipboardEnabled = info.clipboardEnabled,
+                    allowConfigSync = info.allowConfigSync,
+                    groupIds = info.groupIds.ifEmpty { h.groupIds },
+                    groupNames = info.groupNames.ifEmpty { h.groupNames },
+                )
+                if (u != h) {
+                    if (h.id == prefs.activeHostId) prefs.syncActiveHostMirror(u)
+                    updatedHosts[i] = u
+                    onlineMap[u.id] = true
+                    changed = true
+                }
+            }
+        }
+        if (changed) prefs.savePairedHosts(updatedHosts)
+        val activeId = prefs.activeHostId
+        _state.update {
+            it.copy(
+                pairedHosts = updatedHosts,
+                pairedHostOnlineMap = onlineMap,
+                activeHostId = activeId.ifBlank { updatedHosts.firstOrNull()?.id.orEmpty() },
+                desktopOnline = onlineMap[activeId] ?: it.desktopOnline,
+            )
+        }
+    }
+
+    private fun registerWifiAutoHealCallback() {
+        runCatching {
+            val cm = appContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .build()
+            cm.registerNetworkCallback(req, object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    scope.launch {
+                        delay(1500)
+                        refreshLocalReceiverState()
+                        scanNearbyPeers()
+                        refreshAllPairedHostsStatus()
+                    }
+                }
+            })
+        }
+    }
+
+    suspend fun refreshLocalCaStatus(): Boolean = withContext(Dispatchers.IO) {
+        ensureCoreInitialized(null)
+        val pem = runCatching { Ferrycore.localMitmCACertPEM() }.getOrDefault("")
+        val installed = AppInspector.isLocalCACertInstalled(pem)
+        _state.update { it.copy(localCaInstalled = installed) }
+        installed
     }
 
     // --- Embedded Go LAN Receiver (Android <-> Android & PC -> Android) ---
@@ -1234,8 +1551,28 @@ object FerryRepository {
             }
         }
         val devsArr = o.optJSONArray("devices") ?: JSONArray()
+        val grpsArr = o.optJSONArray("groups") ?: JSONArray()
+        val localGrps = buildList {
+            for (i in 0 until grpsArr.length()) {
+                val g = grpsArr.optJSONObject(i) ?: continue
+                add(
+                    LocalGroupSummary(
+                        id = g.optString("id"),
+                        name = g.optString("name"),
+                        note = g.optString("note"),
+                        isPersonal = g.optBoolean("is_personal", false),
+                        clipboardEnabled = g.optBoolean("clipboard_enabled", false),
+                        autoAcceptFiles = g.optBoolean("auto_accept_files", false),
+                        allowConfigSync = g.optBoolean("allow_config_sync", false),
+                        deviceCount = g.optInt("device_count", 0),
+                        onlineCount = g.optInt("online_count", 0),
+                    )
+                )
+            }
+        }
         _state.update {
             it.copy(
+                localGroups = localGrps,
                 receiver = LocalReceiverState(
                     enabled = o.optBoolean("enabled", prefs.receiverEnabled),
                     running = o.optBoolean("running", false),
@@ -1303,6 +1640,9 @@ object FerryRepository {
                 groupName = info?.groupName ?: res.groupName,
                 isPersonal = info?.isPersonal ?: (res.groupId == "personal"),
                 clipboardEnabled = info?.clipboardEnabled ?: res.clipboardEnabled,
+                allowConfigSync = info?.allowConfigSync ?: (res.groupId == "personal"),
+                groupIds = info?.groupIds?.ifEmpty { listOf(res.groupId) } ?: listOf(res.groupId),
+                groupNames = info?.groupNames?.ifEmpty { listOf(res.groupName) } ?: listOf(res.groupName),
             )
             val updated = prefs.loadPairedHosts()
                 .filterNot { it.id == entry.id || (it.hostIp == entry.hostIp && it.hostPort == entry.hostPort) }
@@ -1441,13 +1781,14 @@ object FerryRepository {
                     paired = true,
                     hostName = info.hostName,
                     desktopOnline = true,
+                    pairedHostOnlineMap = it.pairedHostOnlineMap + (prefs.activeHostId to true),
                     desktopInfo = info,
                     clipboardItems = clips,
                     sharedFiles = files,
                 )
             }
         } catch (_: Exception) {
-            _state.update { it.copy(desktopOnline = false) }
+            _state.update { it.copy(desktopOnline = false, pairedHostOnlineMap = it.pairedHostOnlineMap + (prefs.activeHostId to false)) }
         }
     }
 
@@ -1624,6 +1965,137 @@ object FerryRepository {
         return item.coerceToText(appContext)?.toString().orEmpty()
     }
 
+    fun selectChatGroup(groupId: String) {
+        _state.update { it.copy(activeChatGroupId = groupId) }
+        scope.launch { refreshChatMessages(groupId) }
+    }
+
+    suspend fun refreshChatMessages(groupId: String = _state.value.activeChatGroupId) = withContext(Dispatchers.IO) {
+        val rawList = mutableListOf<ChatMessageEntry>()
+        // 1. Active remote host messages first (authoritative when paired & online, so clipboard tag wins)
+        if (groupId != "nearby" && prefs.isPaired()) {
+            runCatching {
+                rawList.addAll(connectClient.fetchMessages(prefs.hostIp, prefs.hostPort, prefs.deviceToken, groupId))
+            }
+        }
+        // 2. Local embedded Go receiver messages
+        if (coreInitialized) {
+            runCatching {
+                val raw = Ferrycore.connectMessagesJSON(groupId)
+                val arr = JSONObject(raw).optJSONArray("messages") ?: JSONArray()
+                rawList.addAll(parseChatMessagesArray(arr, fromRemote = false))
+            }
+        }
+        // Deduplicate by ID and by near-identical text within 5 seconds (prefers clipboard over plain text)
+        val deduped = mutableListOf<ChatMessageEntry>()
+        val seenIds = HashSet<String>()
+        for (m in rawList.sortedWith(compareByDescending<ChatMessageEntry> { it.createdAt }.thenBy { if (it.kind == "clipboard") 0 else 1 })) {
+            if (!seenIds.add(m.id)) continue
+            if (m.kind != "file" && m.text.isNotBlank()) {
+                val dup = deduped.any { prev ->
+                    prev.kind != "file" &&
+                        prev.text == m.text &&
+                        kotlin.math.abs(prev.createdAt - m.createdAt) <= 5000L
+                }
+                if (dup) continue
+            }
+            deduped.add(m)
+        }
+        _state.update { cur ->
+            val nextLatest = cur.groupLatestMessage.toMutableMap()
+            val top = deduped.firstOrNull()
+            if (top != null) nextLatest[groupId] = top else nextLatest.remove(groupId)
+            cur.copy(chatMessages = deduped, groupLatestMessage = nextLatest)
+        }
+    }
+
+    suspend fun refreshAllGroupLatestPreviews() = withContext(Dispatchers.IO) {
+        val latest = _state.value.groupLatestMessage.toMutableMap()
+        if (coreInitialized) {
+            runCatching {
+                val raw = Ferrycore.connectMessagesJSON("")
+                val arr = JSONObject(raw).optJSONArray("messages") ?: JSONArray()
+                for (m in parseChatMessagesArray(arr, fromRemote = false).sortedByDescending { it.createdAt }) {
+                    val prev = latest[m.groupId]
+                    if (prev == null || m.createdAt >= prev.createdAt) latest[m.groupId] = m
+                }
+            }
+        }
+        if (prefs.isPaired()) {
+            runCatching {
+                val remoteMsgs = connectClient.fetchMessages(prefs.hostIp, prefs.hostPort, prefs.deviceToken, "personal")
+                remoteMsgs.maxByOrNull { it.createdAt }?.let { top ->
+                    val prev = latest["personal"]
+                    if (prev == null || top.createdAt >= prev.createdAt) latest["personal"] = top
+                }
+            }
+        }
+        _state.update { it.copy(groupLatestMessage = latest) }
+    }
+
+    suspend fun sendChatMessage(groupId: String, text: String, syncClipboard: Boolean): Result<Unit> = withContext(Dispatchers.IO) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return@withContext Result.failure(IllegalArgumentException("消息不能为空"))
+        var remoteOk = false
+        var remoteErr: Exception? = null
+        if (groupId != "nearby" && prefs.isPaired()) {
+            try {
+                connectClient.sendChatMessage(prefs.hostIp, prefs.hostPort, prefs.deviceToken, groupId, clean, syncClipboard)
+                remoteOk = true
+            } catch (e: Exception) {
+                remoteErr = e
+            }
+        }
+        // Single-source write: only write to local Go engine when NOT already written to remote host
+        if (!remoteOk && coreInitialized) {
+            runCatching { Ferrycore.connectSendMessage(groupId, clean, syncClipboard) }
+        }
+        refreshChatMessages(groupId)
+        if (remoteOk || !prefs.isPaired() || groupId == "nearby") Result.success(Unit)
+        else Result.failure(remoteErr ?: IllegalStateException("发送到远端失败（已存本地记录）"))
+    }
+
+    suspend fun clearChatMessages(groupId: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            if (coreInitialized) {
+                Ferrycore.connectClearMessages(groupId)
+            }
+            refreshChatMessages(groupId)
+        }
+    }
+
+    suspend fun createLocalGroup(name: String, note: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            Ferrycore.connectCreateGroup(name.trim(), note.trim())
+            refreshLocalReceiverState()
+        }
+    }
+
+    suspend fun updateLocalGroup(
+        id: String,
+        name: String,
+        note: String,
+        clipEnabled: Boolean,
+        autoAccept: Boolean,
+        allowConfigSync: Boolean,
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            Ferrycore.connectUpdateGroup(id, name.trim(), note.trim(), clipEnabled, autoAccept, allowConfigSync)
+            refreshLocalReceiverState()
+        }
+    }
+
+    suspend fun deleteLocalGroup(id: String): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            Ferrycore.connectDeleteGroup(id)
+            if (_state.value.activeChatGroupId == id) {
+                _state.update { it.copy(activeChatGroupId = "personal") }
+            }
+            refreshLocalReceiverState()
+            refreshChatMessages(_state.value.activeChatGroupId)
+        }
+    }
+
     private fun startSseLoop() {
         stopSse()
         if (!prefs.isPaired()) return
@@ -1635,7 +2107,8 @@ object FerryRepository {
             port = port,
             token = tok,
             onEvent = { type ->
-                if (type in setOf("clipboard", "clipboard_cleared", "file_added", "file_deleted", "device_updated", "status_changed")) {
+                if (type in setOf("clipboard", "clipboard_cleared", "message_added", "messages_cleared", "file_added", "file_deleted", "device_updated", "status_changed")) {
+                    scope.launch { refreshChatMessages() }
                     scope.launch { refreshDesktopAll() }
                 }
             },

@@ -25,6 +25,8 @@ import android.provider.Settings
 import android.view.WindowManager
 import androidx.core.content.FileProvider
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -38,6 +40,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.NetworkInterface
 import java.net.Socket
+import java.security.KeyStore
 import java.security.MessageDigest
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
@@ -138,6 +141,11 @@ data class EgressIpResult(
     val isp: String,
     val latencyMs: Long,
     val source: String,
+)
+
+data class DualStackEgressIpResult(
+    val ipv4: EgressIpResult?,
+    val ipv6: EgressIpResult?,
 )
 
 data class NetworkProbeResult(
@@ -593,13 +601,7 @@ object AppInspector {
         )
     }
 
-    suspend fun probePublicEgressIp(): Result<EgressIpResult> = withContext(Dispatchers.IO) {
-        val endpoints = listOf(
-            "ip.sb" to "https://api.ip.sb/geoip",
-            "ipwho.is" to "https://ipwho.is/",
-            "ipify" to "https://api64.ipify.org?format=json",
-        )
-        var lastErr: Exception? = null
+    private fun probeSingleStack(endpoints: List<Pair<String, String>>, wantV6: Boolean): EgressIpResult? {
         for ((src, url) in endpoints) {
             try {
                 val t0 = System.currentTimeMillis()
@@ -609,25 +611,82 @@ object AppInspector {
                     .get()
                     .build()
                 probeHttp.newCall(req).execute().use { resp ->
-                    if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+                    if (!resp.isSuccessful) return@use
                     val body = resp.body?.string().orEmpty()
                     val j = JSONObject(body)
                     val ms = System.currentTimeMillis() - t0
-                    val ip = j.optString("ip").ifBlank { throw IllegalStateException("无 IP 字段") }
+                    val ip = j.optString("ip").trim()
+                    if (ip.isBlank()) return@use
+                    val isV6 = ip.contains(":")
+                    if (wantV6 != isV6) return@use
                     val country = j.optString("country").ifBlank { j.optString("country_code") }
                     val city = j.optString("city")
-                    val loc = listOf(country, city).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "未知地区" }
+                    val loc = listOf(country, city).filter { it.isNotBlank() }.joinToString(" · ").ifBlank { "" }
                     val isp = j.optString("isp")
                         .ifBlank { j.optString("organization") }
                         .ifBlank { j.optJSONObject("connection")?.optString("isp").orEmpty() }
-                        .ifBlank { "--" }
-                    return@withContext Result.success(EgressIpResult(ip, loc, isp, ms, src))
+                        .ifBlank { "" }
+                    return EgressIpResult(ip, loc.ifBlank { "公网出口" }, isp.ifBlank { "--" }, ms, src)
                 }
-            } catch (e: Exception) {
-                lastErr = e
+            } catch (_: Exception) {
             }
         }
-        Result.failure(lastErr ?: IllegalStateException("出口 IP 检测失败"))
+        return null
+    }
+
+    suspend fun probeDualStackEgressIp(): Result<DualStackEgressIpResult> = withContext(Dispatchers.IO) {
+        coroutineScope {
+            val v4Job = async {
+                probeSingleStack(
+                    listOf(
+                        "ip.sb" to "https://api-ipv4.ip.sb/geoip",
+                        "ipify" to "https://api.ipify.org?format=json",
+                        "ipwho.is" to "https://ipwho.is/",
+                    ),
+                    wantV6 = false,
+                )
+            }
+            val v6Job = async {
+                probeSingleStack(
+                    listOf(
+                        "ip.sb" to "https://api-ipv6.ip.sb/geoip",
+                        "ipify" to "https://api6.ipify.org?format=json",
+                    ),
+                    wantV6 = true,
+                )
+            }
+            val v4 = v4Job.await()
+            val v6 = v6Job.await()
+            if (v4 == null && v6 == null) {
+                Result.failure(IllegalStateException("IPv4 与 IPv6 出口检测均失败"))
+            } else {
+                Result.success(DualStackEgressIpResult(v4, v6))
+            }
+        }
+    }
+
+    /**
+     * Accurately checks AndroidCAStore (user + system trusted CAs) by comparing SHA-256 fingerprint
+     * of Ferry's local MITM root CA PEM.
+     */
+    suspend fun isLocalCACertInstalled(caPem: String): Boolean = withContext(Dispatchers.IO) {
+        if (caPem.isBlank()) return@withContext false
+        runCatching {
+            val cf = CertificateFactory.getInstance("X.509")
+            val targetCert = cf.generateCertificate(ByteArrayInputStream(caPem.toByteArray(Charsets.UTF_8))) as? X509Certificate
+                ?: return@runCatching false
+            val targetFp = MessageDigest.getInstance("SHA-256").digest(targetCert.encoded)
+            val ks = KeyStore.getInstance("AndroidCAStore")
+            ks.load(null)
+            val aliases = ks.aliases()
+            while (aliases.hasMoreElements()) {
+                val alias = aliases.nextElement()
+                val cert = ks.getCertificate(alias) as? X509Certificate ?: continue
+                val fp = MessageDigest.getInstance("SHA-256").digest(cert.encoded)
+                if (fp.contentEquals(targetFp)) return@runCatching true
+            }
+            false
+        }.getOrDefault(false)
     }
 
     suspend fun probeNetworkHost(rawInput: String): Result<NetworkProbeResult> = withContext(Dispatchers.IO) {

@@ -345,31 +345,61 @@ func extractGroupMembers(p C.Proxy, proxies map[string]C.Proxy) (string, []C.Pro
 	return "", nil, false
 }
 
-// GroupsJSON returns current Mihomo selector/urltest/fallback proxy groups with selected node and latest delay.
+// resolveRunningLeaf recursively follows nested proxy groups until reaching an actual outbound leaf.
+func resolveRunningLeaf(start string, proxies map[string]C.Proxy) string {
+	cur := start
+	visited := make(map[string]bool, 8)
+	for i := 0; i < 8; i++ {
+		if cur == "" || visited[cur] {
+			break
+		}
+		visited[cur] = true
+		p, ok := proxies[cur]
+		if !ok {
+			break
+		}
+		nowName, _, isGroup := extractGroupMembers(p, proxies)
+		if !isGroup || nowName == "" {
+			break
+		}
+		cur = nowName
+	}
+	return cur
+}
+
+// GroupsJSON returns current Mihomo proxy groups + primary-first all_nodes + resolved main outbound.
+// When VPN/engine is stopped, falls back cleanly to OfflinePreview() so nodes remain visible and selectable.
 func GroupsJSON() string {
 	mu.Lock()
 	eng := engine
+	st := store
+	mode := runningMode
 	mu.Unlock()
 
 	type nodeItem struct {
-		Name  string `json:"name"`
-		Type  string `json:"type"`
-		Delay int    `json:"delay"`
+		Name         string `json:"name"`
+		Type         string `json:"type"`
+		Delay        int    `json:"delay"`
+		ProfileID    string `json:"profile_id,omitempty"`
+		ProfileName  string `json:"profile_name,omitempty"`
+		IsPrimarySub bool   `json:"is_primary_sub,omitempty"`
 	}
 	type groupItem struct {
-		Name       string     `json:"name"`
-		Type       string     `json:"type"`
-		Now        string     `json:"now"`
-		Selectable bool       `json:"selectable"`
-		Nodes      []nodeItem `json:"nodes"`
+		Name        string     `json:"name"`
+		Type        string     `json:"type"`
+		Now         string     `json:"now"`
+		ResolvedNow string     `json:"resolved_now,omitempty"`
+		Selectable  bool       `json:"selectable"`
+		IsMain      bool       `json:"is_main,omitempty"`
+		Nodes       []nodeItem `json:"nodes"`
 	}
 
 	proxies := tunnel.Proxies()
 	var names []string
-	if eng != nil {
+	if eng != nil && mode != "" {
 		names = eng.ProxyGroups()
 	}
-	if len(names) == 0 {
+	if len(names) == 0 && mode != "" {
 		for k, p := range proxies {
 			t := p.Type()
 			if t == C.Selector || t == C.URLTest || t == C.Fallback || t == C.LoadBalance {
@@ -381,8 +411,58 @@ func GroupsJSON() string {
 		sort.Strings(names)
 	}
 
+	// Offline fallback: VPN not started yet -> parse enabled subscriptions directly
+	if len(names) == 0 && eng != nil {
+		prev := eng.OfflinePreview()
+		raw, _ := json.Marshal(prev)
+		return string(raw)
+	}
+
+	defaultGroup := ""
+	if eng != nil {
+		defaultGroup = eng.DefaultProxyGroup()
+	}
+
+	primaryProfileID := ""
+	if st != nil {
+		primaryProfileID = st.Get().ActiveProfileID
+	}
+
+	// Build primary-first ordered all_nodes from engine.NodePool()
+	var pool []core.NodeInfo
+	if eng != nil {
+		pool = eng.NodePool()
+	}
+	poolMeta := make(map[string]core.NodeInfo, len(pool))
+	allNodes := make([]nodeItem, 0, len(pool))
+	delayMu.Lock()
+	for _, n := range pool {
+		poolMeta[n.Name] = n
+		d := 0
+		if np, ok := proxies[n.Name]; ok {
+			rawDelay := np.LastDelayForTestUrl(defaultTestURL)
+			if rawDelay > 0 && rawDelay < 65535 {
+				d = int(rawDelay)
+			} else if testedFailed[n.Name] {
+				d = -1
+			}
+		}
+		allNodes = append(allNodes, nodeItem{
+			Name:         n.Name,
+			Type:         n.Type,
+			Delay:        d,
+			ProfileID:    n.ProfileID,
+			ProfileName:  n.ProfileName,
+			IsPrimarySub: n.ProfileID == primaryProfileID,
+		})
+	}
+	delayMu.Unlock()
+
 	seen := make(map[string]bool, len(names))
-	var groups []groupItem
+	groups := make([]groupItem, 0, len(names))
+	mainNow := ""
+	mainResolved := ""
+
 	for _, gn := range names {
 		if seen[gn] || gn == "GLOBAL" {
 			continue
@@ -407,44 +487,94 @@ func GroupsJSON() string {
 			} else if testedFailed[np.Name()] {
 				d = -1
 			}
+			meta := poolMeta[np.Name()]
 			nodes = append(nodes, nodeItem{
-				Name:  np.Name(),
-				Type:  np.Type().String(),
-				Delay: d,
+				Name:         np.Name(),
+				Type:         np.Type().String(),
+				Delay:        d,
+				ProfileID:    meta.ProfileID,
+				ProfileName:  meta.ProfileName,
+				IsPrimarySub: meta.ProfileID != "" && meta.ProfileID == primaryProfileID,
 			})
 		}
 		delayMu.Unlock()
+
+		resNow := resolveRunningLeaf(nowName, proxies)
+		isMain := gn == defaultGroup
+		if isMain {
+			mainNow = nowName
+			mainResolved = resNow
+		}
 		groups = append(groups, groupItem{
-			Name:       gn,
-			Type:       p.Type().String(),
-			Now:        nowName,
-			Selectable: selectable,
-			Nodes:      nodes,
+			Name:        gn,
+			Type:        p.Type().String(),
+			Now:         nowName,
+			ResolvedNow: resNow,
+			Selectable:  selectable,
+			IsMain:      isMain,
+			Nodes:       nodes,
 		})
 	}
-	raw, _ := json.Marshal(map[string]any{"groups": groups})
+
+	if mainNow == "" && len(groups) > 0 {
+		defaultGroup = groups[0].Name
+		groups[0].IsMain = true
+		mainNow = groups[0].Now
+		mainResolved = groups[0].ResolvedNow
+	}
+
+	raw, _ := json.Marshal(map[string]any{
+		"default_group": defaultGroup,
+		"main_now":      mainNow,
+		"main_resolved": mainResolved,
+		"all_nodes":     allNodes,
+		"groups":        groups,
+	})
 	return string(raw)
 }
 
 // SelectNode switches the active node inside a Selector group and persists it.
+// Works both while VPN is running and offline (pre-selection persists into ActiveProfile.Selected).
+// Passing groupName == "__ALL__" targets the default main outbound group.
 func SelectNode(groupName, nodeName string) error {
-	p, ok := tunnel.Proxies()[groupName]
-	if !ok {
-		return fmt.Errorf("未找到分组 %q", groupName)
-	}
-	sel, ok := p.Adapter().(outboundgroup.SelectAble)
-	if !ok {
-		return fmt.Errorf("分组 %q 为自动测速组，不支持手动选点", groupName)
-	}
-	if err := sel.Set(nodeName); err != nil {
-		return err
-	}
-	if cache := cachefile.Cache(); cache != nil {
-		cache.SetSelected(groupName, nodeName)
-	}
 	mu.Lock()
+	eng := engine
 	st := store
+	mode := runningMode
 	mu.Unlock()
+
+	targetGroup := strings.TrimSpace(groupName)
+	if targetGroup == "" || targetGroup == "__ALL__" {
+		if eng != nil && mode != "" {
+			targetGroup = eng.DefaultProxyGroup()
+		} else if eng != nil {
+			targetGroup = eng.OfflinePreview().DefaultGroup
+		}
+		if targetGroup == "" {
+			targetGroup = "PROXY"
+		}
+	}
+
+	// If engine is running, switch live in Mihomo immediately
+	if mode != "" {
+		proxies := tunnel.Proxies()
+		p, ok := proxies[targetGroup]
+		if !ok {
+			return fmt.Errorf("未找到分组 %q", targetGroup)
+		}
+		sel, ok := p.Adapter().(outboundgroup.SelectAble)
+		if !ok {
+			return fmt.Errorf("分组 %q 为自动测速组，不支持手动选点", targetGroup)
+		}
+		if err := sel.Set(nodeName); err != nil {
+			return err
+		}
+		if cache := cachefile.Cache(); cache != nil {
+			cache.SetSelected(targetGroup, nodeName)
+		}
+	}
+
+	// Always persist selection to ActiveProfile.Selected so it survives restarts & offline pre-selection
 	if st != nil {
 		_, _ = st.Update(func(cfg *config.Settings) error {
 			for i := range cfg.Profiles {
@@ -452,7 +582,7 @@ func SelectNode(groupName, nodeName string) error {
 					if cfg.Profiles[i].Selected == nil {
 						cfg.Profiles[i].Selected = make(map[string]string)
 					}
-					cfg.Profiles[i].Selected[groupName] = nodeName
+					cfg.Profiles[i].Selected[targetGroup] = nodeName
 					break
 				}
 			}

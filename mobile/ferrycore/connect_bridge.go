@@ -265,3 +265,96 @@ func ConnectRemoveDevice(id string) error {
 	}
 	return cm.RemoveDevice(strings.TrimSpace(id))
 }
+
+
+// ConnectMessagesJSON returns unified group chat messages for a group (or all groups if empty).
+func ConnectMessagesJSON(groupID string) string {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return `{"messages":[]}`
+	}
+	raw, _ := json.Marshal(map[string]any{"messages": cm.ListMessages(groupID)})
+	return string(raw)
+}
+
+// ConnectSendMessage appends a text/clipboard message to the local embedded connect group stream.
+func ConnectSendMessage(groupID, text string, syncClipboard bool) (string, error) {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return "", err
+	}
+	st := cm.Status()
+	msg, err := cm.SendChatText(groupID, text, st.SelfID, st.DeviceName, syncClipboard, false)
+	if err != nil {
+		return "", err
+	}
+	raw, _ := json.Marshal(msg)
+	return string(raw), nil
+}
+
+// ConnectClearMessages clears local chat history for a group.
+func ConnectClearMessages(groupID string) error {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return err
+	}
+	cm.ClearMessages(groupID)
+	return nil
+}
+
+// ConnectCreateGroup creates a local group with name and note.
+func ConnectCreateGroup(name, note string) (string, error) {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return "", err
+	}
+	g, err := cm.CreateGroupWithNote(name, note)
+	if err != nil {
+		return "", err
+	}
+	raw, _ := json.Marshal(g)
+	return string(raw), nil
+}
+
+// ConnectUpdateGroup updates group name, note and policy flags.
+func ConnectUpdateGroup(id, name, note string, clipEnabled, autoAccept, allowConfigSync bool) (string, error) {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return "", err
+	}
+	var nPtr, notePtr *string
+	if strings.TrimSpace(name) != "" {
+		n := strings.TrimSpace(name)
+		nPtr = &n
+	}
+	notePtr = &note
+	g, err := cm.UpdateGroupFull(id, nPtr, notePtr, &clipEnabled, nil, &autoAccept, &allowConfigSync, false)
+	if err != nil {
+		return "", err
+	}
+	raw, _ := json.Marshal(g)
+	return string(raw), nil
+}
+
+// ConnectSetGroupMembers sets many-to-many member device IDs (JSON array string) for a group.
+func ConnectSetGroupMembers(groupID, memberIDsJSON string) error {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return err
+	}
+	var ids []string
+	if err := json.Unmarshal([]byte(memberIDsJSON), &ids); err != nil {
+		return err
+	}
+	_, err = cm.SetGroupMembers(groupID, ids)
+	return err
+}
+
+// ConnectDeleteGroup deletes a custom group.
+func ConnectDeleteGroup(id string) error {
+	cm, err := requireConnectMgr()
+	if err != nil {
+		return err
+	}
+	return cm.DeleteGroup(id)
+}

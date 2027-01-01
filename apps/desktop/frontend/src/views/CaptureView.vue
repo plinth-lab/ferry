@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NButton, NInput, NInputNumber, NModal, NPopover, NSwitch, NTag, NTooltip, useMessage } from 'naive-ui'
 import {
   ChevronDown,
@@ -981,7 +981,12 @@ async function resolveBp(action: 'resume' | 'pass' | 'abort') {
   }
 }
 
+function closeSSE() {
+  if (es) { es.close(); es = null }
+}
+
 function connectSSE() {
+  closeSSE()
   es = new EventSource(apiURL('/api/mitm/events'))
   es.onmessage = (ev) => {
     try {
@@ -1005,13 +1010,38 @@ function connectSSE() {
   }
 }
 
+let capActive = false
+function onCapSuspend() { closeSSE() }
+function onCapResume() {
+  if (!capActive) return
+  loadAll()
+  connectSSE()
+}
+
 onMounted(() => {
+  capActive = true
+  loadAll()
+  connectSSE()
+  window.addEventListener('ferry:suspend', onCapSuspend)
+  window.addEventListener('ferry:resume', onCapResume)
+})
+
+onActivated(() => {
+  capActive = true
   loadAll()
   connectSSE()
 })
 
+onDeactivated(() => {
+  capActive = false
+  closeSSE()
+})
+
 onUnmounted(() => {
-  es?.close()
+  capActive = false
+  window.removeEventListener('ferry:suspend', onCapSuspend)
+  window.removeEventListener('ferry:resume', onCapResume)
+  closeSSE()
 })
 </script>
 

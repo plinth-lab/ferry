@@ -5,4 +5,5 @@ type Callbacks struct {
 	OnToggleSysProxy func()
 	OnOpenWeb        func()
 	OnQuit           func()
+	OnVisibility     func(visible bool)
 }

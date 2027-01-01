@@ -8,12 +8,16 @@ extern void ferryTrayOnShow(void);
 extern void ferryTrayOnToggleSysProxy(void);
 extern void ferryTrayOnOpenWeb(void);
 extern void ferryTrayOnQuit(void);
+extern void ferryTrayOnVisibility(int visible);
 
 @interface FerryTrayDelegate : NSObject
 - (void)onShow:(id)sender;
 - (void)onToggleSysProxy:(id)sender;
 - (void)onOpenWeb:(id)sender;
 - (void)onQuit:(id)sender;
+- (void)onWindowOcclusionChanged:(NSNotification *)note;
+- (void)onWindowMiniaturized:(NSNotification *)note;
+- (void)onWindowDeminiaturized:(NSNotification *)note;
 @end
 
 @implementation FerryTrayDelegate
@@ -21,6 +25,22 @@ extern void ferryTrayOnQuit(void);
 - (void)onToggleSysProxy:(id)sender { ferryTrayOnToggleSysProxy(); }
 - (void)onOpenWeb:(id)sender { ferryTrayOnOpenWeb(); }
 - (void)onQuit:(id)sender { ferryTrayOnQuit(); }
+- (void)onWindowOcclusionChanged:(NSNotification *)note {
+    NSWindow *win = (NSWindow *)[note object];
+    if (win == nil || win.level != NSNormalWindowLevel) return;
+    BOOL visible = ([win occlusionState] & NSWindowOcclusionStateVisible) != 0 && [win isVisible] && ![win isMiniaturized];
+    ferryTrayOnVisibility(visible ? 1 : 0);
+}
+- (void)onWindowMiniaturized:(NSNotification *)note {
+    NSWindow *win = (NSWindow *)[note object];
+    if (win == nil || win.level != NSNormalWindowLevel) return;
+    ferryTrayOnVisibility(0);
+}
+- (void)onWindowDeminiaturized:(NSNotification *)note {
+    NSWindow *win = (NSWindow *)[note object];
+    if (win == nil || win.level != NSNormalWindowLevel) return;
+    ferryTrayOnVisibility(1);
+}
 @end
 
 static NSStatusItem *gStatusItem = nil;
@@ -93,6 +113,11 @@ void ferryTraySetup(const void *iconBytes, int iconLen) {
 
         gStatusItem.menu = menu;
         [menu release];
+
+        NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+        [nc addObserver:gDelegate selector:@selector(onWindowOcclusionChanged:) name:NSWindowDidChangeOcclusionStateNotification object:nil];
+        [nc addObserver:gDelegate selector:@selector(onWindowMiniaturized:) name:NSWindowDidMiniaturizeNotification object:nil];
+        [nc addObserver:gDelegate selector:@selector(onWindowDeminiaturized:) name:NSWindowDidDeminiaturizeNotification object:nil];
     });
 }
 
@@ -122,6 +147,7 @@ void ferryTrayTeardown(void) {
             gStatusItem = nil;
         }
         if (gDelegate != nil) {
+            [[NSNotificationCenter defaultCenter] removeObserver:gDelegate];
             [gDelegate release];
             gDelegate = nil;
         }

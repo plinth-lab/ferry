@@ -22,6 +22,7 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 
 data class DesktopInfo(
+    val hostId: String = "",
     val hostName: String,
     val hostIp: String,
     val proxyPort: Int,
@@ -35,6 +36,38 @@ data class DesktopInfo(
     val groupName: String = "我的设备",
     val isPersonal: Boolean = true,
     val clipboardEnabled: Boolean = false,
+    val allowConfigSync: Boolean = true,
+    val groupIds: List<String> = emptyList(),
+    val groupNames: List<String> = emptyList(),
+)
+
+data class ChatMessageFileRef(
+    val fileId: String = "",
+    val name: String,
+    val size: Long,
+    val mimeType: String = "",
+    val localPath: String = "",
+    val existsOnDisk: Boolean = false,
+)
+
+data class ChatMessageFileBatch(
+    val offerId: String = "",
+    val encrypted: Boolean = false,
+    val status: String = "downloaded",
+    val direction: String = "",
+    val files: List<ChatMessageFileRef> = emptyList(),
+)
+
+data class ChatMessageEntry(
+    val id: String,
+    val groupId: String,
+    val kind: String, // "clipboard" | "text" | "file"
+    val senderId: String,
+    val senderName: String,
+    val createdAt: Long,
+    val text: String = "",
+    val fileBatch: ChatMessageFileBatch? = null,
+    val fromRemoteHost: Boolean = false,
 )
 
 data class ClipboardEntry(
@@ -151,6 +184,7 @@ class ConnectClient {
             if (!resp.isSuccessful) throw IOException("连接电脑失败 (HTTP ${resp.code})")
             val o = JSONObject(raw)
             DesktopInfo(
+                hostId = o.optString("host_id", ""),
                 hostName = o.optString("host_name", "Ferry 电脑端"),
                 hostIp = o.optString("host_ip", ip).ifBlank { ip },
                 proxyPort = o.optInt("proxy_port", 54121),
@@ -164,6 +198,17 @@ class ConnectClient {
                 groupName = o.optString("group_name", "我的设备"),
                 isPersonal = o.optBoolean("is_personal", true),
                 clipboardEnabled = o.optBoolean("clipboard_enabled", false),
+                allowConfigSync = o.optBoolean("allow_config_sync", o.optBoolean("is_personal", true)),
+                groupIds = buildList {
+                    val arr = o.optJSONArray("group_ids")
+                    if (arr != null) for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                    if (isEmpty()) add(o.optString("group_id", "personal"))
+                },
+                groupNames = buildList {
+                    val arr = o.optJSONArray("group_names")
+                    if (arr != null) for (i in 0 until arr.length()) arr.optString(i).takeIf { it.isNotBlank() }?.let(::add)
+                    if (isEmpty()) add(o.optString("group_name", "我的设备"))
+                },
             )
         }
     }
@@ -221,6 +266,46 @@ class ConnectClient {
             if (!resp.isSuccessful) {
                 val err = runCatching { JSONObject(resp.body?.string().orEmpty()).optString("error") }.getOrNull()
                 throw IOException(err?.ifBlank { null } ?: "发送剪切板失败 (HTTP ${resp.code})")
+            }
+        }
+    }
+
+    suspend fun fetchMessages(ip: String, port: Int, token: String, groupId: String = ""): List<ChatMessageEntry> = withContext(Dispatchers.IO) {
+        val qs = if (groupId.isNotBlank()) "?group_id=${java.net.URLEncoder.encode(groupId, "UTF-8")}" else ""
+        val req = Request.Builder()
+            .url("${baseUrl(ip, port)}/m/api/messages$qs")
+            .header("X-Ferry-Device-Token", token)
+            .get()
+            .build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return@withContext emptyList()
+            val arr = JSONObject(resp.body?.string().orEmpty()).optJSONArray("messages") ?: JSONArray()
+            parseChatMessagesArray(arr, fromRemote = true)
+        }
+    }
+
+    suspend fun sendChatMessage(
+        ip: String,
+        port: Int,
+        token: String,
+        groupId: String,
+        text: String,
+        syncClipboard: Boolean,
+    ) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("group_id", groupId)
+            put("text", text)
+            put("sync_clipboard", syncClipboard)
+        }.toString().toRequestBody(jsonType)
+        val req = Request.Builder()
+            .url("${baseUrl(ip, port)}/m/api/messages")
+            .header("X-Ferry-Device-Token", token)
+            .post(body)
+            .build()
+        http.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) {
+                val err = runCatching { JSONObject(resp.body?.string().orEmpty()).optString("error") }.getOrNull()
+                throw IOException(err?.ifBlank { null } ?: "发送消息失败 (HTTP ${resp.code})")
             }
         }
     }
@@ -570,4 +655,50 @@ class ConnectClient {
         }
     }
 
+}
+
+
+fun parseChatMessagesArray(arr: JSONArray, fromRemote: Boolean = false): List<ChatMessageEntry> = buildList {
+    for (i in 0 until arr.length()) {
+        val o = arr.optJSONObject(i) ?: continue
+        val fbObj = o.optJSONObject("file_batch")
+        val fb = fbObj?.let { b ->
+            val fArr = b.optJSONArray("files") ?: JSONArray()
+            val refs = buildList {
+                for (j in 0 until fArr.length()) {
+                    val f = fArr.optJSONObject(j) ?: continue
+                    add(
+                        ChatMessageFileRef(
+                            fileId = f.optString("file_id"),
+                            name = f.optString("name"),
+                            size = f.optLong("size"),
+                            mimeType = f.optString("mime_type"),
+                            localPath = f.optString("local_path"),
+                            existsOnDisk = f.optBoolean("exists_on_disk", false),
+                        )
+                    )
+                }
+            }
+            ChatMessageFileBatch(
+                offerId = b.optString("offer_id"),
+                encrypted = b.optBoolean("encrypted", false),
+                status = b.optString("status", "downloaded"),
+                direction = b.optString("direction"),
+                files = refs,
+            )
+        }
+        add(
+            ChatMessageEntry(
+                id = o.optString("id"),
+                groupId = o.optString("group_id", "personal"),
+                kind = o.optString("kind", "text"),
+                senderId = o.optString("sender_id"),
+                senderName = o.optString("sender_name", "设备"),
+                createdAt = o.optLong("created_at"),
+                text = o.optString("text"),
+                fileBatch = fb,
+                fromRemoteHost = fromRemote,
+            )
+        )
+    }
 }

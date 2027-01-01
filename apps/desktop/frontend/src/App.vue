@@ -324,50 +324,78 @@ function cycleTheme() {
 
 function openWS(path: string, onMsg: (d: any) => void) {
   let closed = false
+  let cur: WebSocket | null = null
+  let timer: number | null = null
   const connect = () => {
     if (closed) return
     const ws = new WebSocket(wsURL(path))
+    cur = ws
     sockets.push(ws)
     ws.onmessage = (ev) => {
+      if (closed) return
       try { onMsg(JSON.parse(ev.data)) } catch {}
     }
     ws.onclose = () => {
-      if (!closed) setTimeout(connect, 3000)
+      const idx = sockets.indexOf(ws)
+      if (idx >= 0) sockets.splice(idx, 1)
+      if (!closed) {
+        timer = window.setTimeout(connect, 3000)
+      }
     }
   }
   connect()
-  return () => { closed = true }
+  return () => {
+    closed = true
+    if (timer !== null) { clearTimeout(timer); timer = null }
+    if (cur) { try { cur.close() } catch {}; cur = null }
+  }
 }
 
 const cleanups: Array<() => void> = []
+let streamCleanups: Array<() => void> = []
+let streamsActive = false
 
-onMounted(async () => {
-  const mq = window.matchMedia?.('(prefers-color-scheme: dark)')
-  const onMq = (e: MediaQueryListEvent) => { sysDark.value = e.matches }
-  mq?.addEventListener?.('change', onMq)
-  cleanups.push(() => mq?.removeEventListener?.('change', onMq))
+const refreshTotals = async () => {
+  try {
+    const c = await api<{ uploadTotal?: number; downloadTotal?: number }>('/mihomo/connections')
+    if (typeof c?.uploadTotal === 'number') totalUpText.value = fmtBytes(c.uploadTotal)
+    if (typeof c?.downloadTotal === 'number') totalDownText.value = fmtBytes(c.downloadTotal)
+  } catch {}
+}
 
-  await initApiOrigin()
-  await refreshStatus()
+function stopLiveStreams() {
+  if (!streamsActive) return
+  streamsActive = false
+  streamCleanups.forEach(fn => { try { fn() } catch {} })
+  streamCleanups = []
+  sockets.splice(0, sockets.length).forEach(ws => { try { ws.close() } catch {} })
+  window.dispatchEvent(new CustomEvent('ferry:suspend'))
+}
 
-  cleanups.push(openWS('/mihomo/traffic', (d) => {
+function startLiveStreams(isResume = false) {
+  if (streamsActive) {
+    if (isResume) {
+      refreshStatus()
+      refreshPending()
+      refreshTotals()
+      window.dispatchEvent(new CustomEvent('ferry:resume'))
+    }
+    return
+  }
+  streamsActive = true
+
+  streamCleanups.push(openWS('/mihomo/traffic', (d) => {
     upSpeedText.value = `${fmtBytes(d.up)}/s`
     downSpeedText.value = `${fmtBytes(d.down)}/s`
   }))
-  cleanups.push(openWS('/mihomo/memory', (d) => {
+  streamCleanups.push(openWS('/mihomo/memory', (d) => {
     memText.value = fmtBytes(d.inuse)
   }))
-  const refreshTotals = async () => {
-    try {
-      const c = await api<{ uploadTotal?: number; downloadTotal?: number }>('/mihomo/connections')
-      if (typeof c?.uploadTotal === 'number') totalUpText.value = fmtBytes(c.uploadTotal)
-      if (typeof c?.downloadTotal === 'number') totalDownText.value = fmtBytes(c.downloadTotal)
-    } catch {}
-  }
   refreshTotals()
   const tTot = window.setInterval(refreshTotals, 4000)
-  cleanups.push(() => clearInterval(tTot))
-  cleanups.push(openWS('/mihomo/logs?level=info', (d) => {
+  streamCleanups.push(() => clearInterval(tTot))
+
+  streamCleanups.push(openWS('/mihomo/logs?level=info', (d) => {
     logs.value.push({ time: new Date().toTimeString().slice(0, 8), type: d.type || 'info', payload: d.payload || '' })
     if (logs.value.length > 300) logs.value.shift()
   }))
@@ -393,16 +421,52 @@ onMounted(async () => {
         }
       } catch {}
     }
-    cleanups.push(() => es.close())
+    streamCleanups.push(() => es.close())
   } catch {}
 
   const t = window.setInterval(() => { refreshStatus(); refreshPending() }, 8000)
-  cleanups.push(() => clearInterval(t))
+  streamCleanups.push(() => clearInterval(t))
+
+  if (isResume) {
+    refreshStatus()
+    window.dispatchEvent(new CustomEvent('ferry:resume'))
+  }
+}
+
+onMounted(async () => {
+  const mq = window.matchMedia?.('(prefers-color-scheme: dark)')
+  const onMq = (e: MediaQueryListEvent) => { sysDark.value = e.matches }
+  mq?.addEventListener?.('change', onMq)
+  cleanups.push(() => mq?.removeEventListener?.('change', onMq))
+
+  await initApiOrigin()
+  await refreshStatus()
+
+  if (!document.hidden) {
+    startLiveStreams(false)
+  }
+
+  const onVis = () => {
+    if (document.hidden) stopLiveStreams()
+    else startLiveStreams(true)
+  }
+  document.addEventListener('visibilitychange', onVis)
+  cleanups.push(() => document.removeEventListener('visibilitychange', onVis))
+
+  // Native macOS NSWindow occlusion/hide/show event from Wails backend (prevents WKWebView buffer replay!)
+  const wailsRT = (window as any).runtime
+  if (wailsRT?.EventsOn) {
+    const off = wailsRT.EventsOn('ferry:visibility', (visible: boolean) => {
+      if (visible) startLiveStreams(true)
+      else stopLiveStreams()
+    })
+    if (typeof off === 'function') cleanups.push(off)
+  }
 })
 
 onUnmounted(() => {
+  stopLiveStreams()
   cleanups.forEach(fn => fn())
-  sockets.forEach(ws => { try { ws.close() } catch {} })
 })
 </script>
 

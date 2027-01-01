@@ -59,6 +59,11 @@ import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.material.icons.rounded.VerifiedUser
+import androidx.compose.runtime.DisposableEffect
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -113,6 +118,16 @@ fun CaptureScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val obs = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                scope.launch { FerryRepository.refreshLocalCaStatus() }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(obs)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(obs) }
+    }
 
     val isLocalCapturing = state.vpnRunning && state.vpnMode == FerryVpnService.MODE_LOCAL_MITM
     val isDesktopCapturing = state.vpnRunning && state.vpnMode == FerryVpnService.MODE_DESKTOP_MITM
@@ -263,9 +278,18 @@ fun CaptureScreen(
                                     onClick = { installLocalCA() },
                                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
                                 ) {
-                                    Icon(Icons.Rounded.Security, null, modifier = Modifier.size(16.dp))
+                                    Icon(
+                                        if (state.localCaInstalled) Icons.Rounded.VerifiedUser else Icons.Rounded.Security,
+                                        null,
+                                        tint = if (state.localCaInstalled) FerryGreen else MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp),
+                                    )
                                     Spacer(Modifier.width(4.dp))
-                                    Text("安装本机 CA", style = MaterialTheme.typography.labelMedium)
+                                    Text(
+                                        text = if (state.localCaInstalled) "CA 已安装" else "安装本机 CA",
+                                        color = if (state.localCaInstalled) FerryGreen else MaterialTheme.colorScheme.onSecondaryContainer,
+                                        style = MaterialTheme.typography.labelMedium,
+                                    )
                                 }
                                 FilledTonalButton(
                                     onClick = { showAppPickerInLocal = !showAppPickerInLocal },
@@ -317,7 +341,7 @@ fun CaptureScreen(
                         OutlinedTextField(
                             value = flowFilter,
                             onValueChange = { flowFilter = it },
-                            placeholder = { Text("过滤域名 / 路径 / 状态码...") },
+                            placeholder = { Text("搜索域名或路径") },
                             leadingIcon = { Icon(Icons.Rounded.Search, null, modifier = Modifier.size(18.dp)) },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
@@ -411,6 +435,21 @@ fun CaptureScreen(
                                 )
                                 FilledTonalButton(onClick = onOpenScanTab) { Text("扫码配对电脑") }
                             } else {
+                                if (state.pairedHosts.size > 1) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    ) {
+                                        state.pairedHosts.forEach { h ->
+                                            val online = state.pairedHostOnlineMap[h.id] ?: (h.id == state.activeHostId && state.desktopOnline)
+                                            FilterChipPill(
+                                                label = h.name + if (online) " · 在线" else "",
+                                                selected = h.id == state.activeHostId,
+                                                onClick = { FerryRepository.selectPairedHost(h.id) },
+                                            )
+                                        }
+                                    }
+                                }
                                 val mitmPort = state.desktopInfo?.mitmPort ?: FerryRepository.prefs.mitmPort
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onActivated, onDeactivated, onMounted, onUnmounted, ref, watch } from 'vue'
-import { NButton, NInput, NModal, NProgress, NSelect, NSwitch, NTag, NTooltip, useMessage } from 'naive-ui'
+import { NButton, NCheckbox, NCheckboxGroup, NInput, NModal, NProgress, NSelect, NSwitch, NTag, NTooltip, useMessage } from 'naive-ui'
 import {
   Bug,
   ClipboardCopy,
@@ -15,6 +15,8 @@ import {
   Image as ImageIcon,
   Laptop,
   Lock,
+  MessageSquare,
+  Paperclip,
   Package,
   Pencil,
   QrCode,
@@ -35,12 +37,16 @@ import { api, apiURL, fmtBytes } from '../api/ferry'
 interface DeviceGroup {
   id: string
   name: string
+  note?: string
   is_personal: boolean
+  key_version?: number
   invite_code: string
   invite_token: string
   clipboard_enabled: boolean
   auto_clipboard: boolean
   auto_accept_files: boolean
+  allow_config_sync?: boolean
+  member_ids?: string[]
   device_count: number
   online_count: number
   created_at: number
@@ -55,10 +61,40 @@ interface ConnectedDevice {
   port?: number
   group_id: string
   group_name?: string
+  group_ids?: string[]
+  group_names?: string[]
   paired_at: number
   last_seen: number
   online: boolean
   auto_accept?: boolean
+}
+
+interface MessageFileRef {
+  file_id?: string
+  name: string
+  size: number
+  mime_type?: string
+  local_path?: string
+  exists_on_disk: boolean
+}
+
+interface MessageFileBatch {
+  offer_id?: string
+  encrypted?: boolean
+  status: string
+  direction?: string
+  files: MessageFileRef[]
+}
+
+interface ChatMessage {
+  id: string
+  group_id: string
+  kind: 'clipboard' | 'text' | 'file'
+  sender_id: string
+  sender_name: string
+  created_at: number
+  text?: string
+  file_batch?: MessageFileBatch
 }
 
 interface NearbyPeer {
@@ -109,7 +145,10 @@ const busyConfig = ref(false)
 const discovering = ref(false)
 const rotating = ref(false)
 
-// Clipboard
+// Unified Group Chat Message Stream & Clipboard
+const chatMessages = ref<ChatMessage[]>([])
+const chatInput = ref('')
+const sendingChat = ref(false)
 const clipItems = ref<ClipboardItem[]>([])
 const clipInput = ref('')
 const sendingClip = ref(false)
@@ -132,6 +171,13 @@ const hostRenameOpen = ref(false)
 const hostNameDraft = ref('')
 const createGroupOpen = ref(false)
 const newGroupName = ref('')
+const newGroupNote = ref('')
+const editGroupOpen = ref(false)
+const editGroupName = ref('')
+const editGroupNote = ref('')
+const membersModalOpen = ref(false)
+const selectedMemberIds = ref<string[]>([])
+const savingMembers = ref(false)
 const renameOpen = ref(false)
 const renameDevId = ref('')
 const renameDraft = ref('')
@@ -154,7 +200,7 @@ const sendPasscode = ref('')
 const sendingPeer = ref(false)
 const peerFileInputRef = ref<HTMLInputElement | null>(null)
 
-const rightTab = ref<'files' | 'clipboard'>('files')
+const rightTab = ref<'chat' | 'files'>('chat')
 let es: EventSource | null = null
 
 const groups = computed<DeviceGroup[]>(() => connectStatus.value?.groups || [])
@@ -193,7 +239,12 @@ const formattedGroupPIN = computed(() => {
 })
 
 function devicesInGroup(gid: string): ConnectedDevice[] {
-  return devices.value.filter(d => (d.group_id || 'personal') === gid)
+  return devices.value.filter(d => {
+    if (Array.isArray(d.group_ids) && d.group_ids.length > 0) {
+      return d.group_ids.includes(gid)
+    }
+    return (d.group_id || 'personal') === gid
+  })
 }
 
 const filteredFiles = computed(() => {
@@ -236,6 +287,16 @@ function openImagePreview(f: TransferFile) {
   previewImgName.value = f.name
 }
 
+async function loadMessagesForGroup() {
+  const gid = activeGroup.value?.id || 'personal'
+  try {
+    const res = await api<{ messages: ChatMessage[] }>(`/api/connect/messages?group_id=${encodeURIComponent(gid)}`)
+    chatMessages.value = res.messages || []
+  } catch {
+    chatMessages.value = []
+  }
+}
+
 async function loadClipboardForGroup() {
   const gid = activeGroup.value?.id || 'personal'
   try {
@@ -244,6 +305,7 @@ async function loadClipboardForGroup() {
   } catch {
     clipItems.value = []
   }
+  await loadMessagesForGroup()
 }
 
 async function loadAll() {
@@ -337,19 +399,53 @@ async function scanNearby() {
 
 async function createGroup() {
   const name = newGroupName.value.trim()
+  const note = newGroupNote.value.trim()
   if (!name) return msg.warning('请输入分组名称')
   try {
     const res = await api<any>('/api/connect/groups', {
       method: 'POST',
-      body: JSON.stringify({ name }),
+      body: JSON.stringify({ name, note }),
     })
     connectStatus.value = res.connect
     if (res.group?.id) activeGroupId.value = res.group.id
     newGroupName.value = ''
+    newGroupNote.value = ''
     createGroupOpen.value = false
     msg.success(`已创建分组「${name}」`)
   } catch (e: any) {
     msg.error(e.message)
+  }
+}
+
+function openEditGroupModal() {
+  if (!activeGroup.value) return
+  editGroupName.value = activeGroup.value.name
+  editGroupNote.value = activeGroup.value.note || ''
+  editGroupOpen.value = true
+}
+
+async function saveEditGroup() {
+  if (!activeGroup.value) return
+  const name = editGroupName.value.trim()
+  if (!name) return msg.warning('分组名称不能为空')
+  await patchGroup(activeGroup.value.id, { name, note: editGroupNote.value.trim() }, '分组信息已更新')
+  editGroupOpen.value = false
+}
+
+function openMembersModal() {
+  if (!activeGroup.value) return
+  selectedMemberIds.value = devicesInGroup(activeGroup.value.id).map(d => d.id)
+  membersModalOpen.value = true
+}
+
+async function saveGroupMembers() {
+  if (!activeGroup.value || savingMembers.value) return
+  savingMembers.value = true
+  try {
+    await patchGroup(activeGroup.value.id, { member_ids: selectedMemberIds.value }, `已更新「${activeGroup.value.name}」成员`)
+    membersModalOpen.value = false
+  } finally {
+    savingMembers.value = false
   }
 }
 
@@ -593,6 +689,57 @@ async function clearClipboard() {
   }
 }
 
+async function sendChatMessage() {
+  const txt = chatInput.value.trim()
+  if (!txt || sendingChat.value) return
+  sendingChat.value = true
+  try {
+    const syncClip = !!activeGroup.value?.clipboard_enabled
+    await api('/api/connect/messages', {
+      method: 'POST',
+      body: JSON.stringify({
+        group_id: activeGroupId.value,
+        text: txt,
+        sync_clipboard: syncClip,
+      }),
+    })
+    chatInput.value = ''
+    await loadMessagesForGroup()
+  } catch (e: any) {
+    msg.error(e.message)
+  } finally {
+    sendingChat.value = false
+  }
+}
+
+async function clearGroupMessages() {
+  try {
+    await api(`/api/connect/messages?group_id=${encodeURIComponent(activeGroupId.value)}`, { method: 'DELETE' })
+    chatMessages.value = []
+    msg.success('已清空本组消息记录')
+  } catch (e: any) {
+    msg.error(e.message)
+  }
+}
+
+async function copyBubbleText(text: string) {
+  if (!text) return
+  try {
+    await api('/api/connect/clipboard', {
+      method: 'POST',
+      body: JSON.stringify({ group_id: activeGroupId.value, content: text, write_host_os: true }),
+    })
+    msg.success('已复制到本机剪切板')
+  } catch {
+    await copyText(text, '文本')
+  }
+}
+
+function revealFileById(fileId: string) {
+  if (!fileId) return
+  api(`/api/connect/files/${encodeURIComponent(fileId)}/reveal`, { method: 'POST' }).catch((e: any) => msg.error(e.message))
+}
+
 async function uploadSelectedFiles(list: FileList | File[] | null) {
   if (!list || list.length === 0) return
   const arr = Array.from(list)
@@ -700,7 +847,15 @@ function fmtTime(ts: number): string {
   return `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
+function closeSSE() {
+  if (es) {
+    es.close()
+    es = null
+  }
+}
+
 function openSSE() {
+  closeSSE()
   try {
     es = new EventSource(apiURL('/api/connect/events'))
     es.onmessage = ev => {
@@ -712,6 +867,12 @@ function openSSE() {
           }
         } else if (d.type === 'clipboard_cleared') {
           if (!d.payload?.group_id || d.payload.group_id === activeGroupId.value) clipItems.value = []
+        } else if (d.type === 'message_added' && d.payload) {
+          if (!d.payload.group_id || d.payload.group_id === activeGroupId.value) {
+            chatMessages.value = [d.payload, ...chatMessages.value.filter(x => x.id !== d.payload.id)].slice(0, 200)
+          }
+        } else if (d.type === 'messages_cleared') {
+          if (!d.payload?.group_id || d.payload.group_id === activeGroupId.value) chatMessages.value = []
         } else if (d.type === 'file_added' && d.payload) {
           files.value = [d.payload, ...files.value.filter(x => x.id !== d.payload.id)]
         } else if (d.type === 'file_deleted' && d.payload?.id) {
@@ -725,21 +886,41 @@ function openSSE() {
   } catch {}
 }
 
+let viewActive = false
+function onAppSuspend() {
+  closeSSE()
+}
+function onAppResume() {
+  if (!viewActive) return
+  loadAll()
+  openSSE()
+}
+
 onMounted(() => {
+  viewActive = true
+  loadAll()
+  openSSE()
+  window.addEventListener('paste', onWindowPaste)
+  window.addEventListener('ferry:suspend', onAppSuspend)
+  window.addEventListener('ferry:resume', onAppResume)
+})
+onActivated(() => {
+  viewActive = true
   loadAll()
   openSSE()
   window.addEventListener('paste', onWindowPaste)
 })
-onActivated(() => {
-  loadAll()
-  window.addEventListener('paste', onWindowPaste)
-})
 onDeactivated(() => {
+  viewActive = false
+  closeSSE()
   window.removeEventListener('paste', onWindowPaste)
 })
 onUnmounted(() => {
+  viewActive = false
   window.removeEventListener('paste', onWindowPaste)
-  if (es) { es.close(); es = null }
+  window.removeEventListener('ferry:suspend', onAppSuspend)
+  window.removeEventListener('ferry:resume', onAppResume)
+  closeSSE()
 })
 </script>
 
@@ -826,41 +1007,59 @@ onUnmounted(() => {
             </button>
           </div>
 
-          <!-- Active Group Settings Strip -->
-          <div v-if="activeGroup" class="grp-policy-bar">
-            <div class="row-gap">
-              <label class="mini-sw" title="开启后仅本组设备可见和发送剪切板">
-                <span>剪切板</span>
-                <NSwitch
-                  :value="activeGroup.clipboard_enabled"
-                  size="small"
-                  @update:value="v => patchGroup(activeGroup!.id, { clipboard_enabled: v }, v ? `已开启「${activeGroup!.name}」剪切板` : '已关闭组剪切板')"
-                />
-              </label>
-              <label v-if="activeGroup.is_personal" class="mini-sw" title="仅「我的设备」支持自动同步本机 Cmd+C">
-                <span>自动 Cmd+C</span>
-                <NSwitch
-                  :value="activeGroup.auto_clipboard"
-                  size="small"
-                  @update:value="v => patchGroup(activeGroup!.id, { auto_clipboard: v }, v ? '已开启 Cmd+C 自动同步' : '已关闭自动同步')"
-                />
-              </label>
-              <label class="mini-sw" title="在「信任静默」模式下本组来件免弹窗直接保存">
-                <span>组内静默</span>
-                <NSwitch
-                  :value="activeGroup.auto_accept_files"
-                  size="small"
-                  @update:value="v => patchGroup(activeGroup!.id, { auto_accept_files: v })"
-                />
-              </label>
-            </div>
-            <div class="row-gap">
-              <NButton size="tiny" quaternary title="查看本组二维码与验证码" @click="qrModalOpen = true">
-                <template #icon><QrCode :size="12" /></template>
-              </NButton>
-              <NButton v-if="!activeGroup.is_personal" size="tiny" quaternary type="error" title="删除分组" @click="deleteGroup(activeGroup)">
-                <template #icon><Trash2 :size="12" /></template>
-              </NButton>
+          <!-- Active Group Note & Policy Strip -->
+          <div v-if="activeGroup" class="grp-policy-box">
+            <div v-if="activeGroup.note" class="grp-note">{{ activeGroup.note }}</div>
+            <div class="grp-policy-bar">
+              <div class="row-gap">
+                <label class="mini-sw" title="开启后仅本组设备互通剪切板">
+                  <span>剪切板</span>
+                  <NSwitch
+                    :value="activeGroup.clipboard_enabled"
+                    size="small"
+                    @update:value="v => patchGroup(activeGroup!.id, { clipboard_enabled: v }, v ? `已开启「${activeGroup!.name}」剪切板` : '已关闭组剪切板')"
+                  />
+                </label>
+                <label v-if="activeGroup.is_personal" class="mini-sw" title="仅「我的设备」支持自动监听本机 Cmd+C">
+                  <span>自动 Cmd+C</span>
+                  <NSwitch
+                    :value="activeGroup.auto_clipboard"
+                    size="small"
+                    @update:value="v => patchGroup(activeGroup!.id, { auto_clipboard: v }, v ? '已开启 Cmd+C 自动同步' : '已关闭自动同步')"
+                  />
+                </label>
+                <label class="mini-sw" title="组内设备发来文件免弹窗自动保存">
+                  <span>静默收件</span>
+                  <NSwitch
+                    :value="activeGroup.auto_accept_files"
+                    size="small"
+                    @update:value="v => patchGroup(activeGroup!.id, { auto_accept_files: v })"
+                  />
+                </label>
+                <label class="mini-sw" title="允许本组设备拉取本机的代理订阅与分流规则">
+                  <span>配置同步</span>
+                  <NSwitch
+                    :value="!!activeGroup.allow_config_sync"
+                    size="small"
+                    @update:value="v => patchGroup(activeGroup!.id, { allow_config_sync: v }, v ? '已允许本组同步配置' : '已关闭本组配置同步')"
+                  />
+                </label>
+              </div>
+              <div class="row-gap">
+                <NButton size="tiny" secondary title="多对多勾选好友拉入或移出本组" @click="openMembersModal">
+                  <template #icon><Users :size="12" /></template>
+                  拉人
+                </NButton>
+                <NButton size="tiny" quaternary title="编辑分组名称与备注" @click="openEditGroupModal">
+                  <template #icon><Pencil :size="12" /></template>
+                </NButton>
+                <NButton size="tiny" quaternary title="查看配对二维码与验证码" @click="qrModalOpen = true">
+                  <template #icon><QrCode :size="12" /></template>
+                </NButton>
+                <NButton v-if="!activeGroup.is_personal" size="tiny" quaternary type="error" title="删除分组" @click="deleteGroup(activeGroup)">
+                  <template #icon><Trash2 :size="12" /></template>
+                </NButton>
+              </div>
             </div>
           </div>
 
@@ -879,6 +1078,9 @@ onUnmounted(() => {
                 <div class="dev-name-line">
                   <span class="dev-name">{{ dev.name }}</span>
                   <NTag size="tiny" :bordered="false" :type="dev.online ? 'success' : 'default'">{{ dev.platform }}</NTag>
+                  <NTag v-if="(dev.group_names?.length || 0) > 1" size="tiny" :bordered="false" type="info" :title="(dev.group_names || []).join(' / ')">
+                    {{ dev.group_names?.length }} 组
+                  </NTag>
                 </div>
                 <div class="muted mono">{{ dev.ip }} · {{ fmtTime(dev.last_seen) }}</div>
               </div>
@@ -970,34 +1172,113 @@ onUnmounted(() => {
         </div>
       </div>
 
-      <!-- RIGHT COLUMN: Files & Per-Group Clipboard -->
+      <!-- RIGHT COLUMN: Unified Group Chat Stream + LAN File Pool -->
       <div class="card right-card">
+        <input ref="fileInputRef" type="file" multiple style="display:none" @change="e => uploadSelectedFiles((e.target as HTMLInputElement).files)" />
         <div class="card-head">
           <div class="seg-group">
-            <button class="seg-btn" :class="{ active: rightTab === 'files' }" @click="rightTab = 'files'">
-              文件传输 ({{ files.length }})
+            <button class="seg-btn" :class="{ active: rightTab === 'chat' }" @click="rightTab = 'chat'">
+              <MessageSquare :size="12" style="margin-right:4px;vertical-align:-2px" />
+              {{ activeGroup?.name || '分组' }} · 消息流 ({{ chatMessages.length }})
             </button>
-            <button class="seg-btn" :class="{ active: rightTab === 'clipboard' }" @click="rightTab = 'clipboard'">
-              {{ activeGroup?.name || '组' }} · 剪切板 ({{ clipItems.length }})
+            <button class="seg-btn" :class="{ active: rightTab === 'files' }" @click="rightTab = 'files'">
+              互传文件 ({{ files.length }})
             </button>
           </div>
-          <div class="row-gap" v-if="rightTab === 'clipboard' && activeGroup?.clipboard_enabled">
-            <NButton size="tiny" type="primary" secondary :loading="sendingClip" @click="pushCurrentMacClipboard">
+          <div class="row-gap" v-if="rightTab === 'chat'">
+            <NButton v-if="activeGroup?.clipboard_enabled" size="tiny" type="primary" secondary :loading="sendingClip" @click="pushCurrentMacClipboard">
               <template #icon><ClipboardCopy :size="12" /></template>
               推本机剪切板
             </NButton>
-            <NButton size="tiny" quaternary type="error" :disabled="clipItems.length === 0" @click="clearClipboard">
+            <NButton size="tiny" quaternary type="error" :disabled="chatMessages.length === 0" @click="clearGroupMessages">
               清空
             </NButton>
           </div>
-          <span v-else-if="rightTab === 'files'" class="muted mono" :title="connectStatus.save_dir">
+          <span v-else class="muted mono save-dir-hint" :title="connectStatus.save_dir">
             {{ connectStatus.save_dir }}
           </span>
         </div>
 
-        <!-- TAB A: LAN Files -->
-        <template v-if="rightTab === 'files'">
-          <input ref="fileInputRef" type="file" multiple style="display:none" @change="e => uploadSelectedFiles((e.target as HTMLInputElement).files)" />
+        <!-- TAB A: Unified Group Chat Message Stream (Clipboard Bubbles + Text + Temp File Cards) -->
+        <template v-if="rightTab === 'chat'">
+          <div class="scroll-list chat-stream">
+            <div v-if="chatMessages.length === 0" class="empty-inline">
+              「{{ activeGroup?.name || '当前分组' }}」暂无消息记录。发送文字、同步剪切板或收发文件都会以气泡形式留痕。
+            </div>
+            <div
+              v-for="m in chatMessages"
+              :key="m.id"
+              class="chat-bubble"
+              :class="{ self: m.sender_id === 'host' || m.sender_id === connectStatus.self_id, 'is-file': m.kind === 'file' }"
+            >
+              <div class="chat-meta">
+                <div class="row-gap">
+                  <span class="chat-sender">{{ m.sender_name || '设备' }}</span>
+                  <NTag v-if="m.kind === 'clipboard'" size="tiny" :bordered="false" type="info">剪切板</NTag>
+                  <NTag v-else-if="m.kind === 'file'" size="tiny" :bordered="false" type="success">
+                    {{ m.file_batch?.encrypted ? '加密文件' : '临时文件' }}
+                  </NTag>
+                </div>
+                <span class="muted mono">{{ fmtTime(m.created_at) }}</span>
+              </div>
+
+              <!-- File Metadata Card -->
+              <div v-if="m.kind === 'file' && m.file_batch" class="chat-file-card">
+                <div v-for="(fr, idx) in m.file_batch.files" :key="idx" class="chat-file-row">
+                  <FileText :size="15" style="color: var(--native-accent); flex-shrink: 0" />
+                  <div class="chat-file-info">
+                    <div class="chat-file-name">{{ fr.name }}</div>
+                    <div class="muted mono">
+                      {{ fmtBytes(fr.size) }} ·
+                      {{ m.file_batch.status === 'rejected' ? '已拒绝' : (fr.local_path && !fr.exists_on_disk ? '本地文件已清理' : (m.file_batch.status === 'downloaded' ? '已落盘' : '临时分享')) }}
+                    </div>
+                  </div>
+                  <div class="row-gap" v-if="fr.file_id && fr.exists_on_disk">
+                    <NButton size="tiny" quaternary title="在访达中显示" @click="revealFileById(fr.file_id)">
+                      <template #icon><FolderOpen :size="12" /></template>
+                    </NButton>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Clipboard / Text Bubble -->
+              <div v-else class="chat-body" title="点击复制到本机剪切板" @click="copyBubbleText(m.text || '')">
+                <span class="chat-text">{{ m.text }}</span>
+                <Copy :size="12" class="muted clip-copy-ico" />
+              </div>
+            </div>
+          </div>
+
+          <!-- Unified Composer -->
+          <div class="clip-compose">
+            <NInput
+              v-model:value="chatInput"
+              type="textarea"
+              :rows="2"
+              :placeholder="activeGroup?.clipboard_enabled ? `发往「${activeGroup.name}」（同步写入组剪切板，Cmd+Enter 发送）` : `发消息到「${activeGroup?.name || ''}」（Cmd+Enter 发送）`"
+              @keydown.meta.enter.prevent="sendChatMessage"
+              @keydown.ctrl.enter.prevent="sendChatMessage"
+            />
+            <div class="compose-foot">
+              <div class="row-gap">
+                <NButton size="tiny" secondary title="上传文件到局域网互传池" @click="fileInputRef?.click()">
+                  <template #icon><Paperclip :size="12" /></template>
+                  传文件
+                </NButton>
+                <span class="muted">
+                  {{ activeGroup?.auto_clipboard ? '已开启 Cmd+C 自动入流' : (activeGroup?.clipboard_enabled ? '组剪切板已开启' : '仅消息留痕（组剪切板未开）') }}
+                </span>
+              </div>
+              <NButton size="tiny" type="primary" :loading="sendingChat" :disabled="!chatInput.trim()" @click="sendChatMessage">
+                <template #icon><Send :size="12" /></template>
+                发送
+              </NButton>
+            </div>
+          </div>
+        </template>
+
+        <!-- TAB B: LAN Files Pool -->
+        <template v-else>
           <div
             class="dropzone"
             :class="{ drag: dragging }"
@@ -1063,50 +1344,6 @@ onUnmounted(() => {
               </div>
             </div>
           </div>
-        </template>
-
-        <!-- TAB B: Per-Group Isolated Clipboard -->
-        <template v-else>
-          <div v-if="activeGroup && !activeGroup.clipboard_enabled" class="off-guide">
-            <Lock :size="20" class="muted" />
-            <div class="off-title">「{{ activeGroup.name }}」剪切板分享未开启</div>
-            <div class="muted">默认关闭以防跨组泄露，开启后仅本组设备可见。</div>
-            <NButton size="small" type="primary" @click="patchGroup(activeGroup.id, { clipboard_enabled: true }, '已开启本组剪切板')">
-              开启本组剪切板
-            </NButton>
-          </div>
-          <template v-else>
-            <div class="clip-compose">
-              <NInput
-                v-model:value="clipInput"
-                type="textarea"
-                :rows="2"
-                :placeholder="`发往「${activeGroup?.name || ''}」(Cmd+Enter)...`"
-                @keydown.meta.enter.prevent="sendClipboardText"
-                @keydown.ctrl.enter.prevent="sendClipboardText"
-              />
-              <div class="compose-foot">
-                <span class="muted">
-                  {{ activeGroup?.auto_clipboard ? '已开启 Cmd+C 自动同步' : '手动发送模式' }}
-                </span>
-                <NButton size="tiny" type="primary" :loading="sendingClip" @click="sendClipboardText">
-                  <template #icon><Send :size="12" /></template>
-                  发送
-                </NButton>
-              </div>
-            </div>
-
-            <div class="scroll-list">
-              <div v-if="clipItems.length === 0" class="empty-inline">暂无本组剪切板记录。</div>
-              <div v-for="it in clipItems" :key="it.id" class="clip-item" title="点击复制到本机" @click="writeClipToMac(it)">
-                <div class="clip-body">{{ it.content }}</div>
-                <div class="clip-meta">
-                  <span class="muted">{{ it.from_device_name }} · {{ fmtTime(it.created_at) }}</span>
-                  <Copy :size="12" class="muted clip-copy-ico" />
-                </div>
-              </div>
-            </div>
-          </template>
         </template>
       </div>
     </div>
@@ -1192,13 +1429,54 @@ onUnmounted(() => {
       </div>
     </NModal>
 
-    <!-- Create Group Modal -->
-    <NModal v-model:show="createGroupOpen" preset="card" title="新建互联协作组" style="width: 360px; max-width: 90vw">
+    <!-- Create Group Modal (Name + Optional Note) -->
+    <NModal v-model:show="createGroupOpen" preset="card" title="新建互联分组" style="width: 380px; max-width: 90vw">
       <div class="col-stack">
-        <NInput v-model:value="newGroupName" placeholder="如：测试组、美术组" @keyup.enter="createGroup" />
+        <NInput v-model:value="newGroupName" placeholder="分组名称（如：测试机、工作组）" @keyup.enter="createGroup" />
+        <NInput v-model:value="newGroupNote" placeholder="备注（可选，如：仅传安装包，不同步剪切板）" @keyup.enter="createGroup" />
         <div style="display:flex;justify-content:flex-end;gap:8px">
           <NButton size="small" quaternary @click="createGroupOpen = false">取消</NButton>
           <NButton size="small" type="primary" @click="createGroup">创建</NButton>
+        </div>
+      </div>
+    </NModal>
+
+    <!-- Edit Group Name & Note Modal -->
+    <NModal v-model:show="editGroupOpen" preset="card" title="编辑分组名称与备注" style="width: 380px; max-width: 90vw">
+      <div class="col-stack">
+        <NInput v-model:value="editGroupName" placeholder="分组名称" @keyup.enter="saveEditGroup" />
+        <NInput v-model:value="editGroupNote" placeholder="备注（可选）" @keyup.enter="saveEditGroup" />
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <NButton size="small" quaternary @click="editGroupOpen = false">取消</NButton>
+          <NButton size="small" type="primary" @click="saveEditGroup">保存</NButton>
+        </div>
+      </div>
+    </NModal>
+
+    <!-- Many-to-Many Group Members Modal -->
+    <NModal v-model:show="membersModalOpen" preset="card" :title="`管理「${activeGroup?.name || ''}」成员（可多组并存）`" style="width: 420px; max-width: 92vw">
+      <div class="col-stack">
+        <div v-if="devices.length === 0" class="empty-inline">
+          暂无已配对好友设备，请先扫码或输入验证码配对。
+        </div>
+        <NCheckboxGroup v-else v-model:value="selectedMemberIds">
+          <div class="member-check-list">
+            <label v-for="d in devices" :key="d.id" class="member-check-row">
+              <NCheckbox :value="d.id" />
+              <div class="dev-info">
+                <div class="dev-name-line">
+                  <span class="dev-name">{{ d.name }}</span>
+                  <NTag size="tiny" :bordered="false" :type="d.online ? 'success' : 'default'">{{ d.platform }}</NTag>
+                </div>
+                <div class="muted mono">{{ d.ip }} · 当前在：{{ (d.group_names || [d.group_name || '我的设备']).join('、') }}</div>
+              </div>
+            </label>
+          </div>
+        </NCheckboxGroup>
+        <div class="muted" style="font-size:11.5px">同一台设备可同时加入多个分组；移出成员后该组将自动轮换密钥。</div>
+        <div style="display:flex;justify-content:flex-end;gap:8px">
+          <NButton size="small" quaternary @click="membersModalOpen = false">取消</NButton>
+          <NButton size="small" type="primary" :loading="savingMembers" @click="saveGroupMembers">保存成员</NButton>
         </div>
       </div>
     </NModal>
@@ -1371,4 +1649,33 @@ onUnmounted(() => {
 .enc-box { padding: 9px 10px; border-radius: 8px; background: var(--native-surface-subtle); border: 1px solid var(--native-border); }
 .img-lightbox { display: flex; align-items: center; justify-content: center; max-height: 70vh; overflow: auto; }
 .img-lightbox img { max-width: 100%; max-height: 68vh; border-radius: 8px; }
+
+.grp-policy-box { display: flex; flex-direction: column; gap: 6px; }
+.grp-note { font-size: 11.5px; color: var(--native-text-muted); padding: 0 2px; line-height: 1.4; word-break: break-word; }
+.save-dir-hint { max-width: 240px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-stream { display: flex; flex-direction: column; gap: 8px; flex: 1; min-height: 0; overflow-y: auto; padding-right: 2px; }
+.chat-bubble {
+  display: flex; flex-direction: column; gap: 6px; padding: 9px 11px; border-radius: 10px;
+  background: var(--native-surface-subtle); border: 1px solid var(--native-border);
+}
+.chat-bubble.self { background: var(--native-accent-soft); border-color: color-mix(in srgb, var(--native-accent) 28%, var(--native-border)); }
+.chat-meta { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+.chat-sender { font-weight: 600; color: var(--native-text); }
+.chat-body {
+  display: flex; align-items: flex-end; justify-content: space-between; gap: 8px;
+  cursor: pointer; font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
+}
+.chat-text { flex: 1; min-width: 0; }
+.chat-file-card { display: flex; flex-direction: column; gap: 6px; }
+.chat-file-row {
+  display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px;
+  background: var(--native-surface); border: 1px solid var(--native-border);
+}
+.chat-file-info { flex: 1; min-width: 0; }
+.chat-file-name { font-size: 12.5px; font-weight: 600; word-break: break-all; }
+.member-check-list { display: flex; flex-direction: column; gap: 8px; max-height: 280px; overflow-y: auto; }
+.member-check-row {
+  display: flex; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 8px;
+  background: var(--native-surface-subtle); border: 1px solid var(--native-border); cursor: pointer;
+}
 </style>

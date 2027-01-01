@@ -119,6 +119,7 @@ func New(store *config.Store, engine *core.Engine, profiles *profile.Manager, mi
 	mux.HandleFunc("/api/connect/offers", s.handleConnectOffers)
 	mux.HandleFunc("/api/connect/groups/", s.handleConnectGroupAction)
 	mux.HandleFunc("/api/connect/groups", s.handleConnectGroups)
+	mux.HandleFunc("/api/connect/messages", s.handleConnectMessages)
 	mux.HandleFunc("/api/sync/status", s.handleSyncStatus)
 	mux.HandleFunc("/api/sync/config", s.handleSyncConfig)
 	mux.HandleFunc("/api/sync/test", s.handleSyncTest)
