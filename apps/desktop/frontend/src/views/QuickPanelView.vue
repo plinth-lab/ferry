@@ -1,8 +1,8 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  Search, X, Plus, Image as ImageIcon, FileText, Link2, File as FileIcon,
-  Trash2, Pin, Copy, CornerDownLeft, Check, Pencil, ShieldAlert, Clock, Filter,
+  Search, X, Plus, Link2, File as FileIcon, SlidersHorizontal,
+  Trash2, Pin, Copy, CornerDownLeft, Check, Pencil, ShieldAlert, Clock, Filter, ScanText,
 } from 'lucide-vue-next'
 import { api, apiURL, fmtBytes, initApiOrigin } from '../api/ferry'
 
@@ -20,6 +20,7 @@ interface QuickClipItem {
   kind: 'text' | 'link' | 'image' | 'file'
   title?: string
   text?: string
+  ocr_text?: string
   char_count?: number
   image_id?: string
   width?: number
@@ -40,6 +41,11 @@ interface SourceAppInfo {
   name: string
   icon_id?: string
   count: number
+}
+
+interface HighlightPart {
+  text: string
+  hit: boolean
 }
 
 const BOARD_COLORS: Array<{ id: string; hex: string; label: string }> = [
@@ -65,12 +71,16 @@ const sourceApps = ref<SourceAppInfo[]>([])
 const activeTab = ref<string>('clipboard') // 'clipboard' | board.id
 const selectedIdx = ref(0)
 
-// Search & Filter
+// Search & Filter State
 const searchOpen = ref(false)
+const filterPopoverOpen = ref(false)
 const searchQuery = ref('')
+const searchScope = ref<'all' | 'current'>('all')
 const filterKind = ref<'all' | 'image' | 'text' | 'link' | 'file'>('all')
 const filterApp = ref<string>('')
-const filterTime = ref<'all' | 'today' | '7d'>('all')
+const filterTime = ref<'all' | 'today' | 'yesterday' | '7d'>('all')
+const isComposing = ref(false)
+
 const searchInputRef = ref<HTMLInputElement | null>(null)
 const stripRef = ref<HTMLElement | null>(null)
 const rootRef = ref<HTMLElement | null>(null)
@@ -119,48 +129,169 @@ function postNative(payload: Record<string, any>): boolean {
   return false
 }
 
-const activeBoard = computed<Pinboard | null>(() => {
-  if (activeTab.value === 'clipboard') return null
-  return boards.value.find(b => b.id === activeTab.value) || null
+const boardMap = computed(() => {
+  const m = new Map<string, Pinboard>()
+  for (const b of boards.value) m.set(b.id, b)
+  return m
 })
 
-const hasActiveFilter = computed(() =>
-  searchQuery.value.trim() !== '' ||
+const activeBoard = computed<Pinboard | null>(() => {
+  if (activeTab.value === 'clipboard') return null
+  return boardMap.value.get(activeTab.value) || null
+})
+
+const searchTokens = computed<string[]>(() =>
+  searchQuery.value
+    .trim()
+    .toLowerCase()
+    .split(/\s+/)
+    .filter(Boolean)
+)
+
+const hasStructuredFilter = computed(() =>
   filterKind.value !== 'all' ||
   filterApp.value !== '' ||
   filterTime.value !== 'all'
 )
 
-const visibleItems = computed<QuickClipItem[]>(() => {
-  const base = activeTab.value === 'clipboard'
-    ? history.value
-    : pinned.value.filter(it => it.pinboard_id === activeTab.value)
+const hasActiveFilter = computed(() =>
+  searchTokens.value.length > 0 || hasStructuredFilter.value
+)
 
-  const kw = searchQuery.value.trim().toLowerCase()
+const isGlobalSearchActive = computed(() =>
+  (searchOpen.value || hasActiveFilter.value) && searchScope.value === 'all' && boards.value.length > 0
+)
+
+// Candidate pool based on current tab or cross-board global search
+const scopePool = computed<QuickClipItem[]>(() => {
+  if (isGlobalSearchActive.value && hasActiveFilter.value) {
+    // Live history first, then pinned items from all pinboards
+    return [...history.value, ...pinned.value]
+  }
+  if (activeTab.value === 'clipboard') return history.value
+  return pinned.value.filter(it => it.pinboard_id === activeTab.value)
+})
+
+function matchesTimeFilter(ts: number): boolean {
+  if (filterTime.value === 'all') return true
   const now = nowTick.value
-  const startOfToday = new Date(now)
-  startOfToday.setHours(0, 0, 0, 0)
-  const todayMs = startOfToday.getTime()
-  const weekMs = now - 7 * 24 * 3600 * 1000
+  const todayStart = new Date(now)
+  todayStart.setHours(0, 0, 0, 0)
+  const t0 = todayStart.getTime()
+  const y0 = t0 - 24 * 3600 * 1000
+  if (filterTime.value === 'today') return ts >= t0
+  if (filterTime.value === 'yesterday') return ts >= y0 && ts < t0
+  if (filterTime.value === '7d') return ts >= now - 7 * 24 * 3600 * 1000
+  return true
+}
 
-  return base.filter(it => {
+function matchesItemTokens(it: QuickClipItem, tokens: string[]): boolean {
+  if (tokens.length === 0) return true
+  const bName = it.pinboard_id ? (boardMap.value.get(it.pinboard_id)?.name || '') : ''
+  const hay = [
+    it.title,
+    it.text,
+    it.ocr_text,
+    it.file_name,
+    it.file_path,
+    it.source_app,
+    it.source_device,
+    bName,
+  ]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase()
+  return tokens.every(tok => hay.includes(tok))
+}
+
+const visibleItems = computed<QuickClipItem[]>(() => {
+  const tokens = searchTokens.value
+  return scopePool.value.filter(it => {
     if (filterKind.value !== 'all' && it.kind !== filterKind.value) return false
     if (filterApp.value) {
       const src = (it.source_app || it.source_device || '').trim()
       if (src !== filterApp.value) return false
     }
-    if (filterTime.value === 'today' && it.created_at < todayMs) return false
-    if (filterTime.value === '7d' && it.created_at < weekMs) return false
-    if (kw) {
-      const hay = [it.title, it.text, it.file_name, it.file_path, it.source_app, it.source_device]
-        .filter(Boolean)
-        .join(' ')
-        .toLowerCase()
-      if (!hay.includes(kw)) return false
-    }
+    if (!matchesTimeFilter(it.created_at)) return false
+    if (!matchesItemTokens(it, tokens)) return false
     return true
   })
 })
+
+// Live counts for filter popover pills (computed against current scope + query + app + time, ignoring kind)
+const kindCounts = computed(() => {
+  const counts = { all: 0, image: 0, text: 0, link: 0, file: 0 }
+  const tokens = searchTokens.value
+  for (const it of scopePool.value) {
+    if (filterApp.value) {
+      const src = (it.source_app || it.source_device || '').trim()
+      if (src !== filterApp.value) continue
+    }
+    if (!matchesTimeFilter(it.created_at)) continue
+    if (!matchesItemTokens(it, tokens)) continue
+    counts.all++
+    if (it.kind in counts) {
+      counts[it.kind as keyof typeof counts]++
+    }
+  }
+  return counts
+})
+
+const filterAppInfo = computed(() =>
+  sourceApps.value.find(a => a.name === filterApp.value) || null
+)
+
+function timeFilterLabel(v: string): string {
+  switch (v) {
+    case 'today': return '今天'
+    case 'yesterday': return '昨天'
+    case '7d': return '近 7 天'
+    default: return '全部时间'
+  }
+}
+
+function escapeRegExp(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function highlightParts(raw?: string): HighlightPart[] {
+  if (!raw) return []
+  const tokens = searchTokens.value
+  if (tokens.length === 0) return [{ text: raw, hit: false }]
+  const sorted = [...new Set(tokens)].sort((a, b) => b.length - a.length)
+  const re = new RegExp(`(${sorted.map(escapeRegExp).join('|')})`, 'gi')
+  const parts = raw.split(re).filter(Boolean)
+  const tokSet = new Set(tokens)
+  return parts.map(p => ({
+    text: p,
+    hit: tokSet.has(p.toLowerCase()),
+  }))
+}
+
+function ocrSnippetFor(item: QuickClipItem): string {
+  const raw = (item.ocr_text || '').replace(/\s+/g, ' ').trim()
+  if (!raw) return ''
+  const tokens = searchTokens.value
+  if (tokens.length === 0) return raw.slice(0, 64)
+  const lower = raw.toLowerCase()
+  let firstPos = -1
+  for (const t of tokens) {
+    const idx = lower.indexOf(t)
+    if (idx >= 0 && (firstPos === -1 || idx < firstPos)) {
+      firstPos = idx
+    }
+  }
+  if (firstPos < 0) return raw.slice(0, 64)
+  const start = Math.max(0, firstPos - 14)
+  const end = Math.min(raw.length, firstPos + 54)
+  return (start > 0 ? '…' : '') + raw.slice(start, end) + (end < raw.length ? '…' : '')
+}
+
+function ocrMatchesQuery(item: QuickClipItem): boolean {
+  if (!item.ocr_text || searchTokens.value.length === 0) return false
+  const lower = item.ocr_text.toLowerCase()
+  return searchTokens.value.some(t => lower.includes(t))
+}
 
 watch(visibleItems, (list) => {
   if (selectedIdx.value >= list.length) {
@@ -233,8 +364,14 @@ function iconSrc(id?: string): string {
   return apiURL(`/api/connect/quick/icons/${encodeURIComponent(id)}`)
 }
 
+function itemPinboard(item: QuickClipItem): Pinboard | null {
+  if (!item.pinboard_id) return null
+  return boardMap.value.get(item.pinboard_id) || null
+}
+
 function cardHeaderColor(item: QuickClipItem): string {
-  if (activeBoard.value) return colorHex(activeBoard.value.color)
+  const pb = itemPinboard(item) || activeBoard.value
+  if (pb) return colorHex(pb.color)
   switch (item.kind) {
     case 'image': return '#0284C7'
     case 'link': return '#2563EB'
@@ -243,21 +380,23 @@ function cardHeaderColor(item: QuickClipItem): string {
   }
 }
 
-async function triggerCardAction(item: QuickClipItem, mode: 'paste' | 'copy') {
-  const payload = {
-    action: mode,
-    kind: item.kind,
-    text: item.text || '',
-    imageUrl: item.image_id ? imageSrc(item.image_id) : '',
-    filePath: item.file_path || '',
-  }
+async function triggerCardAction(item: QuickClipItem, mode: 'paste' | 'copy', overrideText?: string) {
+  const payload = overrideText !== undefined
+    ? { action: mode, kind: 'text', text: overrideText, imageUrl: '', filePath: '' }
+    : {
+        action: mode,
+        kind: item.kind,
+        text: item.text || '',
+        imageUrl: item.image_id ? imageSrc(item.image_id) : '',
+        filePath: item.file_path || '',
+      }
   if (postNative(payload)) {
     return
   }
-  // Browser preview fallback
-  if (item.text) {
+  const copyTxt = overrideText !== undefined ? overrideText : (item.text || item.ocr_text || '')
+  if (copyTxt) {
     try {
-      await navigator.clipboard.writeText(item.text)
+      await navigator.clipboard.writeText(copyTxt)
       showToast(mode === 'paste' ? '已写入剪贴板（桌面端将自动粘贴）' : '已复制')
     } catch {
       showToast('复制失败')
@@ -268,6 +407,7 @@ async function triggerCardAction(item: QuickClipItem, mode: 'paste' | 'copy') {
 function closeMenus() {
   boardMenu.value = null
   cardMenu.value = null
+  filterPopoverOpen.value = false
 }
 
 function toggleSearch(force?: boolean) {
@@ -276,6 +416,7 @@ function toggleSearch(force?: boolean) {
   if (next) {
     nextTick(() => searchInputRef.value?.focus())
   } else {
+    filterPopoverOpen.value = false
     resetFilters()
   }
 }
@@ -442,6 +583,7 @@ async function saveEditModal() {
 function onBoardContextMenu(e: MouseEvent, board: Pinboard) {
   e.preventDefault()
   cardMenu.value = null
+  filterPopoverOpen.value = false
   const x = Math.min(e.clientX, window.innerWidth - 210)
   const y = Math.min(e.clientY, window.innerHeight - 170)
   boardMenu.value = { x: Math.max(8, x), y: Math.max(8, y), board }
@@ -451,8 +593,9 @@ function onCardContextMenu(e: MouseEvent, item: QuickClipItem, idx: number) {
   e.preventDefault()
   selectedIdx.value = idx
   boardMenu.value = null
-  const x = Math.min(e.clientX, window.innerWidth - 220)
-  const y = Math.min(e.clientY, window.innerHeight - 230)
+  filterPopoverOpen.value = false
+  const x = Math.min(e.clientX, window.innerWidth - 224)
+  const y = Math.min(e.clientY, window.innerHeight - 260)
   cardMenu.value = { x: Math.max(8, x), y: Math.max(8, y), item }
 }
 
@@ -494,6 +637,27 @@ function scrollSelectedIntoView() {
   })
 }
 
+function moveSelection(delta: number) {
+  if (visibleItems.value.length === 0) return
+  selectedIdx.value = Math.max(0, Math.min(visibleItems.value.length - 1, selectedIdx.value + delta))
+  scrollSelectedIntoView()
+}
+
+function onSearchBackspace(e: KeyboardEvent) {
+  if (searchQuery.value.length > 0) return
+  // Pop last filter chip when pressing Backspace on empty search input
+  if (filterTime.value !== 'all') {
+    e.preventDefault()
+    filterTime.value = 'all'
+  } else if (filterApp.value !== '') {
+    e.preventDefault()
+    filterApp.value = ''
+  } else if (filterKind.value !== 'all') {
+    e.preventDefault()
+    filterKind.value = 'all'
+  }
+}
+
 function onKeyDown(e: KeyboardEvent) {
   if (editModal.value || renamingBoardId.value) {
     if (e.key === 'Escape') {
@@ -503,43 +667,79 @@ function onKeyDown(e: KeyboardEvent) {
     return
   }
 
-  const target = e.target as HTMLElement | null
-  const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+  // Respect IME composition (e.g., Sogou IME)
+  if (isComposing.value || e.isComposing) return
 
+  const target = e.target as HTMLElement | null
+  const isSearchInput = target === searchInputRef.value
+  const inInput = target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
+
+  // ⌘F / Ctrl+F -> Focus search
   if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'f') {
     e.preventDefault()
     toggleSearch(true)
     return
   }
 
+  // ⌘1 .. ⌘9 (or Ctrl+1..9) -> Instant paste N-th visible card!
+  if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key >= '1' && e.key <= '9') {
+    const idx = Number(e.key) - 1
+    const item = visibleItems.value[idx]
+    if (item) {
+      e.preventDefault()
+      selectedIdx.value = idx
+      triggerCardAction(item, 'paste')
+      return
+    }
+  }
+
+  // Smart multi-stage Escape
   if (e.key === 'Escape') {
     e.preventDefault()
-    if (boardMenu.value || cardMenu.value) {
+    if (boardMenu.value || cardMenu.value || filterPopoverOpen.value) {
       closeMenus()
+    } else if (hasActiveFilter.value) {
+      resetFilters()
     } else if (searchOpen.value) {
-      toggleSearch(false)
+      searchOpen.value = false
+      rootRef.value?.focus()
     } else {
       postNative({ action: 'hide' })
     }
     return
   }
 
-  if (e.key === 'ArrowRight') {
-    if (inInput && searchQuery.value.length > 0) return
+  // Tab / Shift+Tab / ArrowDown / ArrowUp -> Always navigate cards even while searching!
+  if (e.key === 'Tab' || e.key === 'ArrowDown' || e.key === 'ArrowUp') {
     e.preventDefault()
-    if (visibleItems.value.length > 0) {
-      selectedIdx.value = Math.min(visibleItems.value.length - 1, selectedIdx.value + 1)
-      scrollSelectedIntoView()
+    const delta = (e.key === 'ArrowUp' || (e.key === 'Tab' && e.shiftKey)) ? -1 : 1
+    moveSelection(delta)
+    return
+  }
+
+  // ArrowLeft / ArrowRight -> Navigate cards when outside input OR at search input boundary
+  if (e.key === 'ArrowRight') {
+    if (isSearchInput && searchInputRef.value) {
+      const inp = searchInputRef.value
+      const atEnd = inp.selectionStart === inp.value.length && inp.selectionEnd === inp.value.length
+      if (!atEnd) return
+    } else if (inInput) {
+      return
     }
+    e.preventDefault()
+    moveSelection(1)
     return
   }
   if (e.key === 'ArrowLeft') {
-    if (inInput && searchQuery.value.length > 0) return
-    e.preventDefault()
-    if (visibleItems.value.length > 0) {
-      selectedIdx.value = Math.max(0, selectedIdx.value - 1)
-      scrollSelectedIntoView()
+    if (isSearchInput && searchInputRef.value) {
+      const inp = searchInputRef.value
+      const atStart = inp.selectionStart === 0 && inp.selectionEnd === 0
+      if (!atStart) return
+    } else if (inInput) {
+      return
     }
+    e.preventDefault()
+    moveSelection(-1)
     return
   }
 
@@ -570,10 +770,24 @@ function onKeyDown(e: KeyboardEvent) {
     return
   }
 
-  // Direct type-to-search when not in an input
-  if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey && e.key.length === 1) {
-    searchOpen.value = true
-    nextTick(() => searchInputRef.value?.focus())
+  // Direct type-to-search WITHOUT dropping the first character!
+  if (!inInput && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    if (e.key.length === 1 && e.key !== ' ') {
+      e.preventDefault()
+      searchOpen.value = true
+      searchQuery.value += e.key
+      nextTick(() => {
+        const inp = searchInputRef.value
+        if (inp) {
+          inp.focus()
+          inp.setSelectionRange(inp.value.length, inp.value.length)
+        }
+      })
+    } else if (e.key === 'Process') {
+      // IME started outside input: open and focus immediately
+      searchOpen.value = true
+      nextTick(() => searchInputRef.value?.focus())
+    }
   }
 }
 
@@ -617,69 +831,159 @@ onUnmounted(() => {
 
 <template>
   <div ref="rootRef" class="qp-shell" tabindex="-1" @click="closeMenus">
-    <!-- Top Bar: Search/Filter + Live Clipboard + Colored Pinboards + Add -->
+    <!-- Top Bar: Unified Search + Filter Chips + Live/Pinboards Tabs + Actions -->
     <header class="qp-topbar">
-      <div class="qp-left">
+      <div class="qp-left" @click.stop>
         <button
           class="qp-icon-btn"
           :class="{ active: searchOpen || hasActiveFilter }"
-          title="搜索与筛选 (⌘F)"
-          @click.stop="toggleSearch()"
+          title="搜索与筛选 (⌘F 或直接打字)"
+          @click="toggleSearch()"
         >
           <Search :size="15" />
         </button>
 
-        <template v-if="searchOpen">
-          <div class="qp-search-box" @click.stop>
+        <div v-if="searchOpen" class="qp-search-wrap">
+          <div class="qp-search-box" :class="{ focused: searchOpen }">
+            <!-- Inline Removable Filter Chips -->
+            <button
+              v-if="boards.length > 0"
+              class="qp-chip scope"
+              :title="searchScope === 'all' ? '当前搜索全部剪贴板与固定分组（点击切换仅当前分组）' : '当前仅搜本分组（点击切换全局搜索）'"
+              @click="searchScope = searchScope === 'all' ? 'current' : 'all'"
+            >
+              {{ searchScope === 'all' ? '全局' : (activeBoard?.name || '仅当前') }}
+            </button>
+
+            <span v-if="filterKind !== 'all'" class="qp-chip active">
+              <span>{{ kindLabel(filterKind) }}</span>
+              <button class="qp-chip-x" @click="filterKind = 'all'"><X :size="10" /></button>
+            </span>
+
+            <span v-if="filterApp" class="qp-chip active">
+              <img v-if="filterAppInfo?.icon_id" :src="iconSrc(filterAppInfo.icon_id)" class="qp-chip-ico" />
+              <span>{{ filterApp }}</span>
+              <button class="qp-chip-x" @click="filterApp = ''"><X :size="10" /></button>
+            </span>
+
+            <span v-if="filterTime !== 'all'" class="qp-chip active">
+              <span>{{ timeFilterLabel(filterTime) }}</span>
+              <button class="qp-chip-x" @click="filterTime = 'all'"><X :size="10" /></button>
+            </span>
+
             <input
               ref="searchInputRef"
               v-model="searchQuery"
               class="qp-search-input"
-              placeholder="搜索文本、链接、文件名或来源应用..."
+              placeholder="搜文字、多词空格、截图 OCR..."
+              @compositionstart="isComposing = true"
+              @compositionend="isComposing = false"
+              @keydown.backspace="onSearchBackspace"
             />
-            <button v-if="searchQuery" class="qp-clear-x" @click="searchQuery = ''">
+
+            <span class="qp-match-count mono" :title="`匹配 ${visibleItems.length} / 共 ${scopePool.length} 条`">
+              {{ visibleItems.length }}/{{ scopePool.length }}
+            </span>
+
+            <button v-if="hasActiveFilter" class="qp-clear-x" title="清空关键词与筛选" @click="resetFilters">
               <X :size="12" />
             </button>
-          </div>
 
-          <div class="qp-filter-pills" @click.stop>
             <button
-              v-for="k in [
-                { id: 'all', lbl: '全部' },
-                { id: 'image', lbl: '图片' },
-                { id: 'text', lbl: '文本' },
-                { id: 'link', lbl: '链接' },
-                { id: 'file', lbl: '文件' },
-              ]"
-              :key="k.id"
-              class="qp-fpill"
-              :class="{ active: filterKind === k.id }"
-              @click="filterKind = k.id as any"
+              class="qp-funnel-btn"
+              :class="{ active: filterPopoverOpen || hasStructuredFilter }"
+              title="按类型、来源应用、时间筛选"
+              @click="filterPopoverOpen = !filterPopoverOpen"
             >
-              {{ k.lbl }}
+              <SlidersHorizontal :size="13" />
             </button>
-
-            <select v-if="sourceApps.length > 0" v-model="filterApp" class="qp-select" title="按来源应用或设备筛选">
-              <option value="">全部来源</option>
-              <option v-for="app in sourceApps" :key="app.name" :value="app.name">
-                {{ app.name }} ({{ app.count }})
-              </option>
-            </select>
-
-            <select v-model="filterTime" class="qp-select" title="按时间筛选">
-              <option value="all">全部时间</option>
-              <option value="today">今天</option>
-              <option value="7d">近 7 天</option>
-            </select>
           </div>
-        </template>
+
+          <!-- Frosted Glass Filter Popover -->
+          <div v-if="filterPopoverOpen" class="qp-filter-popover" @click.stop>
+            <div class="qp-fp-row" v-if="boards.length > 0">
+              <span class="qp-fp-label">范围</span>
+              <div class="qp-fp-opts">
+                <button class="qp-fp-opt" :class="{ active: searchScope === 'all' }" @click="searchScope = 'all'">
+                  全部分组（含固定）
+                </button>
+                <button class="qp-fp-opt" :class="{ active: searchScope === 'current' }" @click="searchScope = 'current'">
+                  仅当前（{{ activeBoard?.name || '剪贴板' }}）
+                </button>
+              </div>
+            </div>
+
+            <div class="qp-fp-row">
+              <span class="qp-fp-label">类型</span>
+              <div class="qp-fp-opts">
+                <button
+                  v-for="k in [
+                    { id: 'all', lbl: '全部', cnt: kindCounts.all },
+                    { id: 'image', lbl: '图片', cnt: kindCounts.image },
+                    { id: 'text', lbl: '文本', cnt: kindCounts.text },
+                    { id: 'link', lbl: '链接', cnt: kindCounts.link },
+                    { id: 'file', lbl: '文件', cnt: kindCounts.file },
+                  ]"
+                  :key="k.id"
+                  class="qp-fp-opt"
+                  :class="{ active: filterKind === k.id }"
+                  @click="filterKind = k.id as any"
+                >
+                  <span>{{ k.lbl }}</span>
+                  <span class="qp-fp-cnt mono">{{ k.cnt }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="qp-fp-row" v-if="sourceApps.length > 0">
+              <span class="qp-fp-label">来源</span>
+              <div class="qp-fp-opts">
+                <button class="qp-fp-opt" :class="{ active: filterApp === '' }" @click="filterApp = ''">
+                  全部来源
+                </button>
+                <button
+                  v-for="app in sourceApps"
+                  :key="app.name"
+                  class="qp-fp-opt"
+                  :class="{ active: filterApp === app.name }"
+                  @click="filterApp = filterApp === app.name ? '' : app.name"
+                >
+                  <img v-if="app.icon_id" :src="iconSrc(app.icon_id)" class="qp-fp-app-ico" />
+                  <span>{{ app.name }}</span>
+                  <span class="qp-fp-cnt mono">{{ app.count }}</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="qp-fp-row">
+              <span class="qp-fp-label">时间</span>
+              <div class="qp-fp-opts">
+                <button
+                  v-for="t in [
+                    { id: 'all', lbl: '全部' },
+                    { id: 'today', lbl: '今天' },
+                    { id: 'yesterday', lbl: '昨天' },
+                    { id: '7d', lbl: '近 7 天' },
+                  ]"
+                  :key="t.id"
+                  class="qp-fp-opt"
+                  :class="{ active: filterTime === t.id }"
+                  @click="filterTime = t.id as any"
+                >
+                  {{ t.lbl }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       </div>
 
-      <!-- Center Tabs: Collapse to colored dots when search bar is expanded -->
+      <!-- Center Tabs: Smoothly collapse to colored dots when search bar is expanded -->
       <nav class="qp-tabs" :class="{ compact: searchOpen }">
         <button
           class="qp-tab"
           :class="{ active: activeTab === 'clipboard' }"
+          title="实时剪贴板"
           @click="activeTab = 'clipboard'"
         >
           <span class="qp-dot" style="background: #3B82F6" />
@@ -733,7 +1037,7 @@ onUnmounted(() => {
         </button>
 
         <button
-          v-if="activeBoard"
+          v-if="activeBoard && !searchOpen"
           class="qp-action-pill"
           title="在此分组新增一条常用片段"
           @click="openCreateSnippetModal"
@@ -764,7 +1068,7 @@ onUnmounted(() => {
       <div v-if="visibleItems.length === 0" class="qp-empty">
         <template v-if="hasActiveFilter">
           <Filter :size="20" class="qp-empty-ico" />
-          <span>没有匹配当前筛选条件的剪贴板条目</span>
+          <span>没有匹配当前搜索或筛选条件的条目</span>
           <button class="qp-empty-btn" @click="resetFilters">重置筛选</button>
         </template>
         <template v-else-if="activeBoard">
@@ -782,7 +1086,7 @@ onUnmounted(() => {
         :key="item.id"
         :data-card-idx="idx"
         class="qp-card"
-        :class="{ selected: idx === selectedIdx, pinned: !!activeBoard }"
+        :class="{ selected: idx === selectedIdx, pinned: !!item.pinboard_id }"
         draggable="true"
         @click="selectedIdx = idx"
         @dblclick="triggerCardAction(item, 'paste')"
@@ -790,54 +1094,92 @@ onUnmounted(() => {
         @dragstart="onDragStart($event, item)"
         @dragend="onDragEnd"
       >
-        <!-- Card Header: Live stream shows type + rel-time + app icon; Pinboard shows board color + clean title -->
+        <!-- Card Header -->
         <div class="qp-card-head" :style="{ background: cardHeaderColor(item) }">
           <div class="qp-card-head-left">
-            <template v-if="activeBoard">
-              <span class="qp-card-title">{{ item.title || kindLabel(item.kind) }}</span>
+            <template v-if="itemPinboard(item)">
+              <span class="qp-card-title">
+                <template v-for="(p, pi) in highlightParts(item.title || kindLabel(item.kind))" :key="pi">
+                  <mark v-if="p.hit" class="qp-hl-head">{{ p.text }}</mark>
+                  <template v-else>{{ p.text }}</template>
+                </template>
+              </span>
+              <span v-if="isGlobalSearchActive && hasActiveFilter" class="qp-board-tag">
+                {{ itemPinboard(item)?.name }}
+              </span>
             </template>
             <template v-else>
               <span class="qp-card-kind">{{ kindLabel(item.kind) }}</span>
               <span class="qp-card-time">{{ formatRelTime(item.created_at) }}</span>
             </template>
           </div>
-          <div v-if="!activeBoard" class="qp-card-head-right">
-            <img
-              v-if="item.source_icon_id"
-              :src="iconSrc(item.source_icon_id)"
-              :alt="item.source_app || ''"
-              class="qp-app-icon"
-            />
-            <span v-else-if="item.source_app || item.source_device" class="qp-app-badge">
-              {{ (item.source_app || item.source_device || '').slice(0, 1).toUpperCase() }}
+
+          <div class="qp-card-head-right">
+            <span v-if="idx < 9" class="qp-num-badge mono" :title="`按 ⌘${idx + 1} 直接粘贴`">
+              ⌘{{ idx + 1 }}
             </span>
+            <template v-if="!itemPinboard(item)">
+              <img
+                v-if="item.source_icon_id"
+                :src="iconSrc(item.source_icon_id)"
+                :alt="item.source_app || ''"
+                class="qp-app-icon"
+              />
+              <span v-else-if="item.source_app || item.source_device" class="qp-app-badge">
+                {{ (item.source_app || item.source_device || '').slice(0, 1).toUpperCase() }}
+              </span>
+            </template>
           </div>
         </div>
 
         <!-- Card Body -->
         <div class="qp-card-body" :class="{ 'is-img': item.kind === 'image' }">
-          <!-- Image Card with Checkerboard & Resolution Pill -->
+          <!-- Image Card with Checkerboard, Resolution Pill & OCR Hit Bar -->
           <template v-if="item.kind === 'image' && item.image_id">
             <img :src="imageSrc(item.image_id)" alt="剪贴板图片" class="qp-img-preview" loading="lazy" />
             <span v-if="item.width && item.height" class="qp-res-pill mono">
               {{ item.width }} × {{ item.height }}
             </span>
+            <div v-if="item.ocr_text && ocrMatchesQuery(item)" class="qp-ocr-hit">
+              <ScanText :size="11" class="qp-ocr-ico" />
+              <span class="qp-ocr-text">
+                <template v-for="(p, pi) in highlightParts(ocrSnippetFor(item))" :key="pi">
+                  <mark v-if="p.hit" class="qp-hl-ocr">{{ p.text }}</mark>
+                  <template v-else>{{ p.text }}</template>
+                </template>
+              </span>
+            </div>
           </template>
 
           <!-- Link Card -->
           <template v-else-if="item.kind === 'link'">
             <div class="qp-link-host">
               <Link2 :size="13" />
-              <span>{{ extractDomain(item.text) || '链接' }}</span>
+              <span>
+                <template v-for="(p, pi) in highlightParts(extractDomain(item.text) || '链接')" :key="pi">
+                  <mark v-if="p.hit" class="qp-hl">{{ p.text }}</mark>
+                  <template v-else>{{ p.text }}</template>
+                </template>
+              </span>
             </div>
-            <div class="qp-link-url mono">{{ item.text }}</div>
+            <div class="qp-link-url mono">
+              <template v-for="(p, pi) in highlightParts(item.text)" :key="pi">
+                <mark v-if="p.hit" class="qp-hl">{{ p.text }}</mark>
+                <template v-else>{{ p.text }}</template>
+              </template>
+            </div>
           </template>
 
           <!-- File Card -->
           <template v-else-if="item.kind === 'file'">
             <div class="qp-file-box">
               <FileIcon :size="26" class="qp-file-ico" />
-              <div class="qp-file-name">{{ item.file_name || '文件' }}</div>
+              <div class="qp-file-name">
+                <template v-for="(p, pi) in highlightParts(item.file_name || '文件')" :key="pi">
+                  <mark v-if="p.hit" class="qp-hl">{{ p.text }}</mark>
+                  <template v-else>{{ p.text }}</template>
+                </template>
+              </div>
               <div v-if="item.file_size" class="qp-file-meta mono">{{ fmtBytes(item.file_size) }}</div>
               <div v-if="item.file_path" class="qp-file-path mono">{{ item.file_path }}</div>
             </div>
@@ -845,7 +1187,12 @@ onUnmounted(() => {
 
           <!-- Text Card -->
           <template v-else>
-            <div class="qp-text-content">{{ item.text }}</div>
+            <div class="qp-text-content">
+              <template v-for="(p, pi) in highlightParts(item.text)" :key="pi">
+                <mark v-if="p.hit" class="qp-hl">{{ p.text }}</mark>
+                <template v-else>{{ p.text }}</template>
+              </template>
+            </div>
           </template>
         </div>
 
@@ -854,6 +1201,7 @@ onUnmounted(() => {
           <span class="qp-foot-meta">
             <template v-if="item.kind === 'image'">
               {{ item.width && item.height ? `${item.width}×${item.height}` : 'PNG 图片' }}
+              <span v-if="item.ocr_text" class="qp-ocr-tag">OCR</span>
             </template>
             <template v-else-if="item.kind === 'file'">
               {{ item.file_size ? fmtBytes(item.file_size) : '本地文件' }}
@@ -861,11 +1209,19 @@ onUnmounted(() => {
             <template v-else>
               {{ item.char_count || (item.text?.length || 0) }} 个字符
             </template>
-            <template v-if="!activeBoard && (item.source_app || item.source_device)">
+            <template v-if="!itemPinboard(item) && (item.source_app || item.source_device)">
               · {{ item.source_app || item.source_device }}
             </template>
           </span>
           <div class="qp-foot-ops" @click.stop>
+            <button
+              v-if="item.kind === 'image' && item.ocr_text"
+              class="qp-mini-op"
+              title="复制图中识别文字 (OCR)"
+              @click="triggerCardAction(item, 'copy', item.ocr_text)"
+            >
+              <ScanText :size="12" />
+            </button>
             <button class="qp-mini-op" title="仅复制 (⌘C)" @click="triggerCardAction(item, 'copy')">
               <Copy :size="12" />
             </button>
@@ -925,6 +1281,14 @@ onUnmounted(() => {
       <button class="qp-ctx-item" @click="triggerCardAction(cardMenu.item, 'copy')">
         <Copy :size="13" />
         <span>仅复制到剪贴板</span>
+      </button>
+      <button
+        v-if="cardMenu.item.kind === 'image' && cardMenu.item.ocr_text"
+        class="qp-ctx-item"
+        @click="triggerCardAction(cardMenu.item, 'copy', cardMenu.item.ocr_text); closeMenus()"
+      >
+        <ScanText :size="13" />
+        <span>复制图中文字 (OCR)</span>
       </button>
       <button v-if="cardMenu.item.kind === 'text' || cardMenu.item.kind === 'link'" class="qp-ctx-item" @click="openEditModal(cardMenu.item)">
         <Pencil :size="13" />
@@ -988,6 +1352,7 @@ html.quick-panel-mode #app {
 .qp-shell {
   --qp-bg: rgba(244, 246, 250, 0.88);
   --qp-card: #ffffff;
+  --qp-popover: rgba(255, 255, 255, 0.94);
   --qp-border: rgba(15, 23, 42, 0.11);
   --qp-text: #0f172a;
   --qp-muted: #64748b;
@@ -1014,6 +1379,7 @@ html.quick-panel-mode #app {
   .qp-shell {
     --qp-bg: rgba(24, 26, 32, 0.88);
     --qp-card: #22252e;
+    --qp-popover: rgba(34, 37, 46, 0.95);
     --qp-border: rgba(255, 255, 255, 0.11);
     --qp-text: #f1f5f9;
     --qp-muted: #94a3b8;
@@ -1037,6 +1403,8 @@ html.quick-panel-mode #app {
   gap: 10px;
   border-bottom: 1px solid var(--qp-border);
   flex-shrink: 0;
+  position: relative;
+  z-index: 40;
 }
 
 .qp-left, .qp-right {
@@ -1064,65 +1432,184 @@ html.quick-panel-mode #app {
   color: var(--qp-text);
 }
 
+/* Search Box + Chips + Popover */
+.qp-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
 .qp-search-box {
   display: flex;
   align-items: center;
+  gap: 5px;
   background: var(--qp-card);
   border: 1px solid var(--qp-border);
-  border-radius: 8px;
-  padding: 0 8px;
-  height: 28px;
-  width: 220px;
+  border-radius: 9px;
+  padding: 0 6px 0 7px;
+  height: 30px;
+  min-width: 320px;
+  max-width: 560px;
+  transition: border-color 0.14s, box-shadow 0.14s;
 }
+.qp-search-box:focus-within {
+  border-color: #0A84FF;
+  box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.18);
+}
+
+.qp-chip {
+  height: 20px;
+  padding: 0 6px;
+  border-radius: 5px;
+  border: none;
+  font-size: 11px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+.qp-chip.scope {
+  background: var(--qp-pill-bg);
+  color: var(--qp-muted);
+  cursor: pointer;
+}
+.qp-chip.scope:hover {
+  background: var(--qp-pill-active);
+  color: var(--qp-text);
+}
+.qp-chip.active {
+  background: rgba(10, 132, 255, 0.15);
+  color: #0A84FF;
+}
+.qp-chip-ico {
+  width: 13px;
+  height: 13px;
+  border-radius: 3px;
+  object-fit: cover;
+}
+.qp-chip-x {
+  border: none;
+  background: transparent;
+  color: inherit;
+  padding: 0;
+  display: inline-flex;
+  cursor: pointer;
+  opacity: 0.75;
+}
+.qp-chip-x:hover { opacity: 1; }
+
 .qp-search-input {
   flex: 1;
-  min-width: 0;
+  min-width: 110px;
   border: none;
   outline: none;
   background: transparent;
   color: var(--qp-text);
   font-size: 12.5px;
 }
-.qp-clear-x {
+
+.qp-match-count {
+  font-size: 10.5px;
+  color: var(--qp-muted);
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--qp-pill-bg);
+  flex-shrink: 0;
+}
+
+.qp-clear-x, .qp-funnel-btn {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
   border: none;
   background: transparent;
   color: var(--qp-muted);
   cursor: pointer;
   display: inline-flex;
-  padding: 2px;
-}
-
-.qp-filter-pills {
-  display: flex;
   align-items: center;
-  gap: 4px;
+  justify-content: center;
+  flex-shrink: 0;
 }
-.qp-fpill {
-  height: 25px;
-  padding: 0 9px;
-  border-radius: 6px;
-  border: none;
+.qp-clear-x:hover, .qp-funnel-btn:hover {
   background: var(--qp-pill-bg);
-  color: var(--qp-muted);
-  font-size: 11.5px;
-  font-weight: 500;
-  cursor: pointer;
-  white-space: nowrap;
+  color: var(--qp-text);
 }
-.qp-fpill.active {
+.qp-funnel-btn.active {
   background: #0A84FF;
   color: #fff;
 }
-.qp-select {
-  height: 25px;
-  padding: 0 6px;
-  border-radius: 6px;
+
+/* Frosted Glass Filter Popover */
+.qp-filter-popover {
+  position: absolute;
+  top: 38px;
+  left: 0;
+  width: 470px;
+  max-width: 82vw;
+  padding: 11px 12px;
+  border-radius: 12px;
+  background: var(--qp-popover);
+  backdrop-filter: blur(24px) saturate(180%);
+  -webkit-backdrop-filter: blur(24px) saturate(180%);
   border: 1px solid var(--qp-border);
-  background: var(--qp-card);
+  box-shadow: 0 12px 34px rgba(0, 0, 0, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  z-index: 75;
+}
+.qp-fp-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+.qp-fp-label {
+  width: 32px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--qp-muted);
+  line-height: 24px;
+  flex-shrink: 0;
+}
+.qp-fp-opts {
+  flex: 1;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.qp-fp-opt {
+  height: 24px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  background: var(--qp-pill-bg);
   color: var(--qp-text);
   font-size: 11.5px;
-  outline: none;
-  max-width: 130px;
+  font-weight: 500;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.qp-fp-opt:hover {
+  background: var(--qp-pill-active);
+}
+.qp-fp-opt.active {
+  background: #0A84FF;
+  color: #fff;
+}
+.qp-fp-cnt {
+  font-size: 10px;
+  opacity: 0.72;
+}
+.qp-fp-app-ico {
+  width: 14px;
+  height: 14px;
+  border-radius: 3px;
+  object-fit: cover;
 }
 
 .qp-tabs {
@@ -1306,6 +1793,12 @@ html.quick-panel-mode #app {
   flex-direction: column;
   min-width: 0;
 }
+.qp-card-head-right {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
 .qp-card-kind, .qp-card-title {
   font-size: 13px;
   font-weight: 700;
@@ -1314,10 +1807,21 @@ html.quick-panel-mode #app {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.qp-card-time {
-  font-size: 11px;
-  opacity: 0.85;
+.qp-card-time, .qp-board-tag {
+  font-size: 10.5px;
+  opacity: 0.88;
   line-height: 1.2;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.qp-num-badge {
+  font-size: 10px;
+  font-weight: 600;
+  padding: 1px 4px;
+  border-radius: 4px;
+  background: rgba(0, 0, 0, 0.22);
+  color: rgba(255, 255, 255, 0.92);
 }
 .qp-app-icon {
   width: 24px;
@@ -1371,13 +1875,58 @@ html.quick-panel-mode #app {
 .qp-res-pill {
   position: absolute;
   right: 8px;
-  bottom: 8px;
+  top: 8px;
   padding: 2px 7px;
   border-radius: 999px;
   background: rgba(15, 23, 42, 0.72);
   color: #fff;
   font-size: 10.5px;
   backdrop-filter: blur(6px);
+}
+.qp-ocr-hit {
+  position: absolute;
+  left: 6px;
+  right: 6px;
+  bottom: 6px;
+  padding: 4px 7px;
+  border-radius: 7px;
+  background: rgba(15, 23, 42, 0.82);
+  color: #f8fafc;
+  font-size: 10.5px;
+  line-height: 1.35;
+  display: flex;
+  align-items: flex-start;
+  gap: 5px;
+  backdrop-filter: blur(8px);
+}
+.qp-ocr-ico { flex-shrink: 0; margin-top: 2px; color: #38bdf8; }
+.qp-ocr-text {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  word-break: break-all;
+}
+
+/* Search Highlight Marks */
+.qp-hl {
+  background: rgba(250, 204, 21, 0.45);
+  color: inherit;
+  border-radius: 3px;
+  padding: 0 1px;
+}
+.qp-hl-head {
+  background: rgba(255, 255, 255, 0.34);
+  color: #fff;
+  border-radius: 3px;
+  padding: 0 2px;
+}
+.qp-hl-ocr {
+  background: #facc15;
+  color: #0f172a;
+  border-radius: 2px;
+  padding: 0 2px;
+  font-weight: 600;
 }
 
 .qp-text-content {
@@ -1458,6 +2007,17 @@ html.quick-panel-mode #app {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+.qp-ocr-tag {
+  font-size: 9.5px;
+  font-weight: 700;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(14, 165, 233, 0.16);
+  color: #0284c7;
 }
 .qp-foot-ops {
   display: flex;

@@ -4,6 +4,7 @@
 #import <WebKit/WebKit.h>
 #import <Carbon/Carbon.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <Vision/Vision.h>
 #import <dispatch/dispatch.h>
 #import "quickpanel_darwin.h"
 
@@ -191,7 +192,14 @@ static void ferryWriteAndOptionallyPaste(NSDictionary *msg, BOOL doPaste) {
         if (!doPaste) return;
 
         if (gPrevApp != nil && !gPrevApp.terminated) {
-            [gPrevApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+            if (@available(macOS 14.0, *)) {
+                [gPrevApp activateWithOptions:0];
+            } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                [gPrevApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+            }
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(85 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             if (!AXIsProcessTrusted()) return;
@@ -275,6 +283,41 @@ static NSString *ferryEncodeAppIconPNG(NSRunningApplication *app) {
     [rep release];
     if (png == nil || png.length == 0) return nil;
     return [png base64EncodedStringWithOptions:0];
+}
+
+
+static NSString *ferryRecognizeImageOCR(NSData *imgData) {
+    if (imgData == nil || imgData.length == 0) return nil;
+    @autoreleasepool {
+        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithData:imgData options:@{}];
+        if (handler == nil) return nil;
+
+        __block NSMutableArray<NSString *> *lines = [NSMutableArray array];
+        VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *request, NSError *error) {
+            if (error != nil || request.results == nil) return;
+            for (VNRecognizedTextObservation *obs in request.results) {
+                VNRecognizedText *top = [[obs topCandidates:1] firstObject];
+                if (top != nil && top.string.length > 0) {
+                    [lines addObject:top.string];
+                }
+            }
+        }];
+        req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
+        req.usesLanguageCorrection = YES;
+        req.recognitionLanguages = @[@"zh-Hans", @"zh-Hant", @"en-US"];
+
+        NSError *err = nil;
+        [handler performRequests:@[req] error:&err];
+        [req release];
+        [handler release];
+
+        if (lines.count == 0) return nil;
+        NSString *joined = [lines componentsJoinedByString:@"\n"];
+        if (joined.length > 6000) {
+            joined = [joined substringToIndex:6000];
+        }
+        return [joined copy]; // caller releases
+    }
 }
 
 @implementation FerryQuickController
@@ -375,12 +418,23 @@ static NSString *ferryEncodeAppIconPNG(NSRunningApplication *app) {
                 payload[@"image_base64"] = [finalPng base64EncodedStringWithOptions:0];
                 payload[@"width"] = @(rep.pixelsWide);
                 payload[@"height"] = @(rep.pixelsHigh);
-                NSData *jd = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
-                if (jd != nil) {
-                    NSString *js = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding];
-                    ferryQuickOnClipCaptured([js UTF8String]);
-                    [js release];
-                }
+                NSMutableDictionary *asyncPayload = [payload mutableCopy];
+                NSData *ocrData = [finalPng copy];
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    NSString *ocr = ferryRecognizeImageOCR(ocrData);
+                    if (ocr != nil && ocr.length > 0) {
+                        asyncPayload[@"ocr_text"] = ocr;
+                    }
+                    if (ocr != nil) [ocr release];
+                    [ocrData release];
+                    NSData *jd = [NSJSONSerialization dataWithJSONObject:asyncPayload options:0 error:nil];
+                    [asyncPayload release];
+                    if (jd != nil) {
+                        NSString *js = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding];
+                        ferryQuickOnClipCaptured([js UTF8String]);
+                        [js release];
+                    }
+                });
                 return;
             }
         }

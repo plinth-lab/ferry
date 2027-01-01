@@ -41,6 +41,7 @@ type QuickClipItem struct {
 	Kind           string `json:"kind"` // "text" | "link" | "image" | "file"
 	Title          string `json:"title,omitempty"`
 	Text           string `json:"text,omitempty"`
+	OCRText        string `json:"ocr_text,omitempty"`
 	CharCount      int    `json:"char_count,omitempty"`
 	ImageID        string `json:"image_id,omitempty"`
 	Width          int    `json:"width,omitempty"`
@@ -63,6 +64,7 @@ type IngestQuickClipReq struct {
 	Kind           string `json:"kind,omitempty"`
 	Title          string `json:"title,omitempty"`
 	Text           string `json:"text,omitempty"`
+	OCRText        string `json:"ocr_text,omitempty"`
 	ImageBase64    string `json:"image_base64,omitempty"`
 	Width          int    `json:"width,omitempty"`
 	Height         int    `json:"height,omitempty"`
@@ -325,6 +327,7 @@ func (m *Manager) IngestQuickClip(req IngestQuickClipReq) (QuickClipItem, error)
 			Kind:           kind,
 			Title:          strings.TrimSpace(req.Title),
 			Text:           req.Text,
+			OCRText:        truncateOCR(req.OCRText),
 			CharCount:      utf8.RuneCountInString(req.Text),
 			Width:          req.Width,
 			Height:         req.Height,
@@ -366,6 +369,9 @@ func (m *Manager) IngestQuickClip(req IngestQuickClipReq) (QuickClipItem, error)
 			if iconID != "" {
 				updated.SourceIconID = iconID
 			}
+			if updated.OCRText == "" && strings.TrimSpace(req.OCRText) != "" {
+				updated.OCRText = truncateOCR(req.OCRText)
+			}
 			m.quickHistory = append(m.quickHistory[:i], m.quickHistory[i+1:]...)
 			m.quickHistory = append([]QuickClipItem{updated}, m.quickHistory...)
 			m.saveQuickStateLocked()
@@ -380,6 +386,7 @@ func (m *Manager) IngestQuickClip(req IngestQuickClipReq) (QuickClipItem, error)
 		Kind:           kind,
 		Title:          strings.TrimSpace(req.Title),
 		Text:           req.Text,
+		OCRText:        truncateOCR(req.OCRText),
 		CharCount:      utf8.RuneCountInString(req.Text),
 		Width:          req.Width,
 		Height:         req.Height,
@@ -635,7 +642,7 @@ func (m *Manager) PinQuickClip(itemID, targetBoardID string) (QuickClipItem, err
 }
 
 // UpdateQuickClip edits a card's custom title or text content.
-func (m *Manager) UpdateQuickClip(id string, title, text *string) (QuickClipItem, error) {
+func (m *Manager) UpdateQuickClip(id string, title, text, ocrText *string) (QuickClipItem, error) {
 	m.mu.Lock()
 	updateList := func(list []QuickClipItem) (QuickClipItem, bool) {
 		for i := range list {
@@ -648,6 +655,9 @@ func (m *Manager) UpdateQuickClip(id string, title, text *string) (QuickClipItem
 					list[i].CharCount = utf8.RuneCountInString(*text)
 					list[i].Kind = detectClipKind("", *text)
 					list[i].ContentHash = "txt:" + hashText(*text)
+				}
+				if ocrText != nil {
+					list[i].OCRText = truncateOCR(*ocrText)
 				}
 				return list[i], true
 			}
@@ -742,4 +752,16 @@ func (m *Manager) ReloadQuickState() {
 	m.loadQuickStateLocked()
 	m.mu.Unlock()
 	m.publish(Event{Type: "quick_updated", Payload: map[string]bool{"reloaded": true}})
+}
+
+func truncateOCR(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) == 0 {
+		return ""
+	}
+	if utf8.RuneCountInString(s) > 8000 {
+		runes := []rune(s)
+		return string(runes[:8000])
+	}
+	return s
 }

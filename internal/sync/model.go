@@ -31,6 +31,7 @@ type SyncPinnedItem struct {
 	Kind        string `json:"kind"` // "text" | "link" | "image" | "file"
 	Title       string `json:"title,omitempty"`
 	Text        string `json:"text,omitempty"`
+	OCRText     string `json:"ocr_text,omitempty"`
 	CharCount   int    `json:"char_count,omitempty"`
 	ImageID     string `json:"image_id,omitempty"`
 	ImageBase64 string `json:"image_base64,omitempty"` // embedded for small pinned images (<= 1.5 MiB)

@@ -3,7 +3,7 @@
 package quickpanel
 
 /*
-#cgo LDFLAGS: -framework Cocoa -framework WebKit -framework Carbon -framework ApplicationServices
+#cgo LDFLAGS: -framework Cocoa -framework WebKit -framework Carbon -framework ApplicationServices -framework Vision
 #include <stdlib.h>
 #include "quickpanel_darwin.h"
 */
