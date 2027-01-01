@@ -21,6 +21,7 @@ import {
   Copy,
   FolderKanban,
   Globe,
+  Layers,
   Settings,
   ShieldBan,
   Smartphone,
@@ -34,12 +35,13 @@ import RoutingView from './views/RoutingView.vue'
 import ProfilesView from './views/ProfilesView.vue'
 import ConnectionsView from './views/ConnectionsView.vue'
 import CaptureView from './views/CaptureView.vue'
+import DevToolsView from './views/DevToolsView.vue'
 import DevicesView from './views/DevicesView.vue'
 import CloudSyncView from './views/CloudSyncView.vue'
 import McpView from './views/McpView.vue'
 import SettingsView from './views/SettingsView.vue'
 
-type ViewKey = 'proxies' | 'routing' | 'profiles' | 'connections' | 'devices' | 'cloudsync' | 'capture' | 'mcp' | 'settings'
+type ViewKey = 'proxies' | 'routing' | 'profiles' | 'connections' | 'devices' | 'cloudsync' | 'capture' | 'devtools' | 'mcp' | 'settings'
 
 const isMac = /mac/i.test(navigator.platform || navigator.userAgent)
 const sysDark = ref(window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true)
@@ -105,6 +107,7 @@ const VIEW_COMPONENTS: Record<ViewKey, any> = {
   devices: markRaw(DevicesView),
   cloudsync: markRaw(CloudSyncView),
   capture: markRaw(CaptureView),
+  devtools: markRaw(DevToolsView),
   mcp: markRaw(McpView),
   settings: markRaw(SettingsView),
 }
@@ -117,6 +120,7 @@ const VIEW_TITLES: Record<ViewKey, string> = {
   devices: '设备互联',
   cloudsync: '云同步',
   capture: '抓包与断点',
+  devtools: '环境与端口',
   mcp: 'AI & MCP',
   settings: '设置',
 }
@@ -526,16 +530,24 @@ onUnmounted(() => {
             </button>
 
             <button class="nav-sec nav-sec-btn" @click="devExpanded = !devExpanded">
-              <span>开发者工具 {{ devExpanded || activeView === 'capture' ? '▾' : '▸' }}</span>
+              <span>开发者工具 {{ devExpanded || activeView === 'capture' || activeView === 'devtools' ? '▾' : '▸' }}</span>
             </button>
             <button
-              v-if="devExpanded || activeView === 'capture'"
+              v-if="devExpanded || activeView === 'capture' || activeView === 'devtools'"
               class="nav-item"
               :class="{ active: activeView === 'capture' }"
               @click="activeView = 'capture'"
             >
               <Bug :size="15" /><span>抓包与断点</span>
               <span v-if="status?.mitm?.flow_count" class="nav-badge">{{ status.mitm.flow_count }}</span>
+            </button>
+            <button
+              v-if="devExpanded || activeView === 'capture' || activeView === 'devtools'"
+              class="nav-item"
+              :class="{ active: activeView === 'devtools' }"
+              @click="activeView = 'devtools'"
+            >
+              <Layers :size="15" /><span>环境与端口</span>
             </button>
 
             <div class="nav-spacer"></div>
@@ -596,6 +608,7 @@ onUnmounted(() => {
                 @changed="refreshStatus"
                 @capture-device="onCaptureDevice"
                 @clear-client-filter="captureClientFilter = null"
+                @open-devtools="devExpanded = true; activeView = 'devtools'"
               />
             </KeepAlive>
           </main>

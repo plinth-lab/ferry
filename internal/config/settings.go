@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 )
 
@@ -112,6 +113,17 @@ type ProfileMeta struct {
 	Selected     map[string]string `json:"selected,omitempty"`
 }
 
+// HostsProfile represents a named, switchable Hosts environment (e.g. 本地联调 / 测试服 / 预发).
+type HostsProfile struct {
+	ID        string            `json:"id"`
+	Name      string            `json:"name"`
+	Color     string            `json:"color,omitempty"`
+	Enabled   bool              `json:"enabled"`
+	Entries   map[string]string `json:"entries,omitempty"`
+	RawText   string            `json:"raw_text,omitempty"`
+	UpdatedAt int64             `json:"updated_at,omitempty"`
+}
+
 // Settings holds persistent Ferry configuration.
 type Settings struct {
 	MixedPort         int           `json:"mixed_port"`
@@ -157,6 +169,8 @@ type Settings struct {
 	CustomRoutes      []RouteRule       `json:"custom_routes"`
 	HostsEnabled      bool              `json:"hosts_enabled"`
 	Hosts             map[string]string `json:"hosts,omitempty"`
+	HostsProfiles     []HostsProfile    `json:"hosts_profiles,omitempty"`
+	SentinelPorts     []int             `json:"sentinel_ports,omitempty"`
 	AutoRegionGroups  bool              `json:"auto_region_groups"`
 	CustomGroups      []CustomGroup     `json:"custom_groups,omitempty"`
 	ServiceRoutes     map[string]string `json:"service_routes,omitempty"`
@@ -389,6 +403,53 @@ func (s *Store) normalizeLocked() {
 	if s.settings.CustomRoutes == nil {
 		s.settings.CustomRoutes = []RouteRule{}
 	}
+	if len(s.settings.HostsProfiles) == 0 && len(s.settings.Hosts) > 0 {
+		s.settings.HostsProfiles = []HostsProfile{{
+			ID:      "default",
+			Name:    "默认环境",
+			Color:   "blue",
+			Enabled: true,
+			Entries: cloneStringMap(s.settings.Hosts),
+		}}
+	}
+	if s.settings.HostsProfiles == nil {
+		s.settings.HostsProfiles = []HostsProfile{}
+	} else {
+		seenIDs := make(map[string]bool, len(s.settings.HostsProfiles))
+		cleaned := make([]HostsProfile, 0, len(s.settings.HostsProfiles))
+		for _, hp := range s.settings.HostsProfiles {
+			hp.ID = strings.TrimSpace(hp.ID)
+			hp.Name = strings.TrimSpace(hp.Name)
+			if hp.ID == "" || seenIDs[hp.ID] {
+				continue
+			}
+			if hp.Name == "" {
+				hp.Name = hp.ID
+			}
+			if hp.Color == "" {
+				hp.Color = "blue"
+			}
+			if hp.Entries == nil {
+				hp.Entries = map[string]string{}
+			}
+			seenIDs[hp.ID] = true
+			cleaned = append(cleaned, hp)
+		}
+		s.settings.HostsProfiles = cleaned
+	}
+	if len(s.settings.SentinelPorts) > 0 {
+		seenPort := make(map[int]bool, len(s.settings.SentinelPorts))
+		ports := make([]int, 0, len(s.settings.SentinelPorts))
+		for _, pt := range s.settings.SentinelPorts {
+			if pt >= 1 && pt <= 65535 && !seenPort[pt] && len(ports) < 64 {
+				seenPort[pt] = true
+				ports = append(ports, pt)
+			}
+		}
+		s.settings.SentinelPorts = ports
+	} else if s.settings.SentinelPorts == nil {
+		s.settings.SentinelPorts = []int{}
+	}
 	if s.settings.Profiles == nil {
 		s.settings.Profiles = []ProfileMeta{}
 	}
@@ -512,6 +573,17 @@ func cloneSettings(in Settings) Settings {
 	}
 	out.ServiceRoutes = cloneStringMap(in.ServiceRoutes)
 	out.Hosts = cloneStringMap(in.Hosts)
+	if in.HostsProfiles != nil {
+		out.HostsProfiles = make([]HostsProfile, len(in.HostsProfiles))
+		for i, hp := range in.HostsProfiles {
+			cp := hp
+			cp.Entries = cloneStringMap(hp.Entries)
+			out.HostsProfiles[i] = cp
+		}
+	}
+	if in.SentinelPorts != nil {
+		out.SentinelPorts = append([]int(nil), in.SentinelPorts...)
+	}
 	if in.EnabledProfileIDs != nil {
 		out.EnabledProfileIDs = append([]string(nil), in.EnabledProfileIDs...)
 	}
@@ -540,4 +612,60 @@ func cloneStringMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+
+// EffectiveHosts returns the active merged domain->IP map injected into Mihomo DNS.
+// When HostsEnabled is false, returns an empty map. When HostsProfiles is populated,
+// enabled profiles are merged in order (later enabled profiles override earlier ones).
+func EffectiveHosts(st Settings) map[string]string {
+	if !st.HostsEnabled {
+		return map[string]string{}
+	}
+	out := map[string]string{}
+	if len(st.HostsProfiles) > 0 {
+		for _, hp := range st.HostsProfiles {
+			if !hp.Enabled {
+				continue
+			}
+			for k, v := range hp.Entries {
+				k = strings.TrimSpace(k)
+				v = strings.TrimSpace(v)
+				if k != "" && v != "" {
+					out[k] = v
+				}
+			}
+		}
+		return out
+	}
+	for k, v := range st.Hosts {
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		if k != "" && v != "" {
+			out[k] = v
+		}
+	}
+	return out
+}
+
+// SyncHostsFromProfiles materializes merged enabled profile entries into legacy cfg.Hosts
+// so existing desktop/mobile/sync consumers stay 100% consistent.
+func SyncHostsFromProfiles(cfg *Settings) {
+	if cfg == nil || len(cfg.HostsProfiles) == 0 {
+		return
+	}
+	merged := map[string]string{}
+	for _, hp := range cfg.HostsProfiles {
+		if !hp.Enabled {
+			continue
+		}
+		for k, v := range hp.Entries {
+			k = strings.TrimSpace(k)
+			v = strings.TrimSpace(v)
+			if k != "" && v != "" {
+				merged[k] = v
+			}
+		}
+	}
+	cfg.Hosts = merged
 }

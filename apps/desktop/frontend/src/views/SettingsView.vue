@@ -22,7 +22,7 @@ interface HostRow {
 }
 
 const props = defineProps<{ highlightTun?: boolean }>()
-const emit = defineEmits<{ (e: 'changed'): void }>()
+const emit = defineEmits<{ (e: 'changed'): void; (e: 'open-devtools'): void }>()
 const msg = useMessage()
 const dialog = useDialog()
 const status = sharedStatus
@@ -783,6 +783,9 @@ onActivated(() => {
         </div>
         <div class="row-gap">
           <template v-if="!editingHosts">
+            <NButton size="small" quaternary @click="emit('open-devtools')">
+              多环境切换 →
+            </NButton>
             <NButton size="small" secondary @click="startEditHosts">
               <template #icon><Pencil :size="13" /></template>
               编辑

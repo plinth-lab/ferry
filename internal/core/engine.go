@@ -416,17 +416,13 @@ func BuildRuntimeYAMLMultiWithTunOptions(inputs []ProfileInput, st config.Settin
 		}
 	}
 
-	if st.HostsEnabled && len(st.Hosts) > 0 {
+	if effectiveHosts := config.EffectiveHosts(st); len(effectiveHosts) > 0 {
 		hostsMap, _ := doc["hosts"].(map[string]any)
 		if hostsMap == nil {
 			hostsMap = map[string]any{}
 		}
-		for k, v := range st.Hosts {
-			k = strings.TrimSpace(k)
-			v = strings.TrimSpace(v)
-			if k != "" && v != "" {
-				hostsMap[k] = v
-			}
+		for k, v := range effectiveHosts {
+			hostsMap[k] = v
 		}
 		doc["hosts"] = hostsMap
 		dnsMap, _ := doc["dns"].(map[string]any)
@@ -434,6 +430,7 @@ func BuildRuntimeYAMLMultiWithTunOptions(inputs []ProfileInput, st config.Settin
 			dnsMap = map[string]any{"enable": true}
 		}
 		dnsMap["use-hosts"] = true
+		dnsMap["use-system-hosts"] = true
 		doc["dns"] = dnsMap
 	}
 

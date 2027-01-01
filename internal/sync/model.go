@@ -54,8 +54,9 @@ type ConfigSnapshot struct {
 	RoutingPreset     string               `json:"routing_preset"`
 	AdBlockEnabled    bool                 `json:"adblock_enabled"`
 	AutoRegionGroups  bool                 `json:"auto_region_groups"`
-	HostsEnabled      bool                 `json:"hosts_enabled"`
-	Hosts             map[string]string    `json:"hosts,omitempty"`
+	HostsEnabled      bool                  `json:"hosts_enabled"`
+	Hosts             map[string]string     `json:"hosts,omitempty"`
+	HostsProfiles     []config.HostsProfile `json:"hosts_profiles,omitempty"`
 	ActiveProfileID   string               `json:"active_profile_id"`
 	EnabledProfileIDs []string             `json:"enabled_profile_ids,omitempty"`
 	Profiles          []SyncProfilePayload `json:"profiles"`

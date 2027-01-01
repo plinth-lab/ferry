@@ -143,6 +143,13 @@ func New(store *config.Store, engine *core.Engine, profiles *profile.Manager, mi
 	mux.HandleFunc("/api/sync/preview", s.handleSyncPreview)
 	mux.HandleFunc("/api/sync/pull", s.handleSyncPull)
 	mux.HandleFunc("/api/sync/restore", s.handleSyncRestore)
+	mux.HandleFunc("/api/devtools/hosts", s.handleDevToolsHosts)
+	mux.HandleFunc("/api/devtools/hosts/toggle", s.handleDevToolsHostsToggle)
+	mux.HandleFunc("/api/devtools/hosts/profiles", s.handleDevToolsHostsProfiles)
+	mux.HandleFunc("/api/devtools/hosts/profiles/", s.handleDevToolsHostsProfileAction)
+	mux.HandleFunc("/api/devtools/ports", s.handleDevToolsPorts)
+	mux.HandleFunc("/api/devtools/ports/sentinel", s.handleDevToolsSentinelPorts)
+	mux.HandleFunc("/api/devtools/ports/kill", s.handleDevToolsPortKill)
 	mux.Handle("/mcp", s.mcpSrv)
 	mux.Handle("/mihomo/", s.mihomoProxyHandler())
 
@@ -391,6 +398,18 @@ func (s *Server) handleSettings(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			cfg.Hosts = cleaned
+			if len(cfg.HostsProfiles) == 0 && len(cleaned) > 0 {
+				cfg.HostsProfiles = []config.HostsProfile{{
+					ID:      "default",
+					Name:    "默认环境",
+					Color:   "blue",
+					Enabled: true,
+					Entries: cleaned,
+				}}
+			} else if len(cfg.HostsProfiles) == 1 && cfg.HostsProfiles[0].ID == "default" {
+				cfg.HostsProfiles[0].Entries = cleaned
+				cfg.HostsProfiles[0].RawText = ""
+			}
 		}
 		if req.AllowLAN != nil {
 			cfg.AllowLAN = *req.AllowLAN

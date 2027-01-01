@@ -60,6 +60,7 @@ func CaptureSnapshot(st *config.Store) ConfigSnapshot {
 		AutoRegionGroups:  cfg.AutoRegionGroups,
 		HostsEnabled:      cfg.HostsEnabled,
 		Hosts:             cloneMap(cfg.Hosts),
+		HostsProfiles:     cloneHostsProfiles(cfg.HostsProfiles),
 		ActiveProfileID:   cfg.ActiveProfileID,
 		EnabledProfileIDs: append([]string(nil), cfg.EnabledProfileIDs...),
 		Profiles:          profs,
@@ -255,6 +256,7 @@ func ThreeWayMerge(base *ConfigSnapshot, local, remote ConfigSnapshot) ConfigSna
 	// 5. Merge ServiceRoutes & Hosts (union, local wins if changed from base)
 	out.ServiceRoutes = mergeStringMap3Way(baseMap(base, true), local.ServiceRoutes, remote.ServiceRoutes)
 	out.Hosts = mergeStringMap3Way(baseMap(base, false), local.Hosts, remote.Hosts)
+	out.HostsProfiles = mergeHostsProfiles3Way(base, local.HostsProfiles, remote.HostsProfiles, tombstones, addTomb, now)
 
 	// Scalar toggles: if local diverged from base while remote matched base, keep local
 	if base != nil {
@@ -543,6 +545,10 @@ func ApplySnapshot(st *config.Store, snap ConfigSnapshot, strategy string) error
 			cfg.AutoRegionGroups = snap.AutoRegionGroups
 			cfg.HostsEnabled = snap.HostsEnabled
 			cfg.Hosts = cloneMap(snap.Hosts)
+			if len(snap.HostsProfiles) > 0 {
+				cfg.HostsProfiles = cloneHostsProfiles(snap.HostsProfiles)
+				config.SyncHostsFromProfiles(cfg)
+			}
 			cfg.CustomRoutes = append([]config.RouteRule(nil), snap.CustomRoutes...)
 			cfg.CustomGroups = append([]config.CustomGroup(nil), snap.CustomGroups...)
 			cfg.ServiceRoutes = cloneMap(snap.ServiceRoutes)
@@ -685,6 +691,23 @@ func ApplySnapshot(st *config.Store, snap ConfigSnapshot, strategy string) error
 			for k, v := range snap.Hosts {
 				cfg.Hosts[k] = v
 			}
+			if len(snap.HostsProfiles) > 0 {
+				byID := make(map[string]int, len(cfg.HostsProfiles))
+				for i, hp := range cfg.HostsProfiles {
+					byID[hp.ID] = i
+				}
+				for _, nhp := range snap.HostsProfiles {
+					cp := nhp
+					cp.Entries = cloneMap(nhp.Entries)
+					if idx, ok := byID[nhp.ID]; ok {
+						cfg.HostsProfiles[idx] = cp
+					} else {
+						byID[nhp.ID] = len(cfg.HostsProfiles)
+						cfg.HostsProfiles = append(cfg.HostsProfiles, cp)
+					}
+				}
+				config.SyncHostsFromProfiles(cfg)
+			}
 		}
 		return nil
 	})
@@ -706,6 +729,90 @@ func cloneMap(in map[string]string) map[string]string {
 	out := make(map[string]string, len(in))
 	for k, v := range in {
 		out[k] = v
+	}
+	return out
+}
+
+
+func cloneHostsProfiles(in []config.HostsProfile) []config.HostsProfile {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make([]config.HostsProfile, len(in))
+	for i, hp := range in {
+		cp := hp
+		cp.Entries = cloneMap(hp.Entries)
+		out[i] = cp
+	}
+	return out
+}
+
+func mergeHostsProfiles3Way(
+	base *ConfigSnapshot,
+	local, remote []config.HostsProfile,
+	tombstones map[string]int64,
+	addTomb func(string, int64),
+	now int64,
+) []config.HostsProfile {
+	if len(local) == 0 && len(remote) == 0 {
+		return nil
+	}
+	baseByID := map[string]config.HostsProfile{}
+	if base != nil {
+		for _, hp := range base.HostsProfiles {
+			baseByID[hp.ID] = hp
+		}
+	}
+	localByID := map[string]config.HostsProfile{}
+	for _, hp := range local {
+		localByID[hp.ID] = hp
+	}
+	remoteByID := map[string]config.HostsProfile{}
+	for _, hp := range remote {
+		remoteByID[hp.ID] = hp
+	}
+	for id := range baseByID {
+		if _, ok := localByID[id]; !ok {
+			addTomb("hosts_profile:"+id, now)
+		}
+		if _, ok := remoteByID[id]; !ok {
+			addTomb("hosts_profile:"+id, now)
+		}
+	}
+	seen := map[string]bool{}
+	var out []config.HostsProfile
+	pick := func(id string) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		if _, dead := tombstones["hosts_profile:"+id]; dead {
+			return
+		}
+		l, lOk := localByID[id]
+		r, rOk := remoteByID[id]
+		if lOk && rOk {
+			chosen := r
+			if l.UpdatedAt > r.UpdatedAt {
+				chosen = l
+			}
+			chosen.Entries = cloneMap(chosen.Entries)
+			out = append(out, chosen)
+		} else if lOk {
+			cp := l
+			cp.Entries = cloneMap(l.Entries)
+			out = append(out, cp)
+		} else if rOk {
+			cp := r
+			cp.Entries = cloneMap(r.Entries)
+			out = append(out, cp)
+		}
+	}
+	for _, hp := range remote {
+		pick(hp.ID)
+	}
+	for _, hp := range local {
+		pick(hp.ID)
 	}
 	return out
 }
