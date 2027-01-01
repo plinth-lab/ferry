@@ -67,12 +67,18 @@ static void ferryQuickEvalToast(NSString *msg) {
 
 static void ferryQuickSyncMetaJS(void) {
     BOOL trusted = AXIsProcessTrusted();
-    if (trusted && gExpandTap == NULL) {
+    if (trusted && (gExpandTap == NULL || !CFMachPortIsValid(gExpandTap) || !CGEventTapIsEnabled(gExpandTap))) {
         ferryEnsureExpandTapOnMain();
     }
+    BOOL expandActive = (trusted && gExpandTap != NULL && CFMachPortIsValid(gExpandTap) && CGEventTapIsEnabled(gExpandTap));
+    NSUInteger ruleCount = (gExpandRules != nil) ? gExpandRules.count : 0;
     if (gWebView == nil) return;
-    NSString *js = [NSString stringWithFormat:@"window.__ferryQuickSetMeta && window.__ferryQuickSetMeta(%s, '%s')",
-                    trusted ? "true" : "false", gHotkeyLabel];
+    NSString *js = [NSString stringWithFormat:
+        @"window.__ferryQuickSetMeta && window.__ferryQuickSetMeta(%s, '%s', %s, %lu)",
+        trusted ? "true" : "false",
+        gHotkeyLabel,
+        expandActive ? "true" : "false",
+        (unsigned long)ruleCount];
     [gWebView evaluateJavaScript:js completionHandler:nil];
 }
 
@@ -571,12 +577,26 @@ static CGEventRef ferryExpandEventCallback(CGEventTapProxy proxy, CGEventType ty
 }
 
 static void ferryEnsureExpandTapOnMain(void) {
-    if (gExpandTap != NULL) {
-        CGEventTapEnable(gExpandTap, true);
-        return;
-    }
     if (!AXIsProcessTrusted()) {
         return;
+    }
+    if (gExpandTap != NULL) {
+        if (CFMachPortIsValid(gExpandTap)) {
+            CGEventTapEnable(gExpandTap, true);
+            if (CGEventTapIsEnabled(gExpandTap)) {
+                return;
+            }
+        }
+        // Stale or invalidated Mach port (e.g. after TCC toggle/sleep): rebuild tap while keeping gExpandRules
+        CGEventTapEnable(gExpandTap, false);
+        if (gExpandRunLoopSource != NULL) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), gExpandRunLoopSource, kCFRunLoopCommonModes);
+            CFRelease(gExpandRunLoopSource);
+            gExpandRunLoopSource = NULL;
+        }
+        CFMachPortInvalidate(gExpandTap);
+        CFRelease(gExpandTap);
+        gExpandTap = NULL;
     }
     if (gExpandBuf == nil) {
         gExpandBuf = [[NSMutableString alloc] initWithCapacity:64];
@@ -823,6 +843,26 @@ static NSString *ferryEncodeAppIconPNG(NSRunningApplication *app) {
         ferryQuickSyncMetaJS();
     } else if ([action isEqualToString:@"syncExpandRules"]) {
         ferryQuickRefreshExpandRules();
+        ferryQuickSyncMetaJS();
+    } else if ([action isEqualToString:@"retryExpandTap"]) {
+        if (!AXIsProcessTrusted()) {
+            NSDictionary *opts = @{(id)kAXTrustedCheckOptionPrompt: @YES};
+            AXIsProcessTrustedWithOptions((CFDictionaryRef)opts);
+            NSURL *prefURL = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+            if (prefURL != nil) {
+                [[NSWorkspace sharedWorkspace] openURL:prefURL];
+            }
+            ferryQuickSyncMetaJS();
+        } else {
+            ferryEnsureExpandTapOnMain();
+            ferryQuickRefreshExpandRules();
+            ferryQuickSyncMetaJS();
+            if (gExpandTap != NULL && CGEventTapIsEnabled(gExpandTap)) {
+                ferryQuickEvalToast(@"全局打字展开已激活");
+            } else {
+                ferryQuickEvalToast(@"CGEventTap 启动受限，请重新勾选辅助功能权限");
+            }
+        }
     }
 }
 
@@ -1064,11 +1104,12 @@ void ferryQuickSetExpandRules(const char *rulesJSON) {
         if (gExpandRules.count > 0 && gExpandTap == NULL && AXIsProcessTrusted()) {
             ferryEnsureExpandTapOnMain();
         }
+        ferryQuickSyncMetaJS();
     });
 }
 
 int ferryQuickExpandTapActive(void) {
-    return (gExpandTap != NULL && CGEventTapIsEnabled(gExpandTap)) ? 1 : 0;
+    return (AXIsProcessTrusted() && gExpandTap != NULL && CFMachPortIsValid(gExpandTap) && CGEventTapIsEnabled(gExpandTap)) ? 1 : 0;
 }
 
 void ferryQuickTeardown(void) {

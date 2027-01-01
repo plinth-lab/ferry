@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Search, X, Plus, Link2, File as FileIcon, SlidersHorizontal,
-  Trash2, Pin, Copy, CornerDownLeft, Check, Pencil, ShieldAlert, Clock, Filter,
+  Trash2, Pin, Copy, CornerDownLeft, Check, Pencil, ShieldAlert, Clock, Filter, Zap, RefreshCw,
 } from 'lucide-vue-next'
 import { api, apiURL, fmtBytes, initApiOrigin } from '../api/ferry'
 
@@ -87,7 +87,12 @@ const stripRef = ref<HTMLElement | null>(null)
 const rootRef = ref<HTMLElement | null>(null)
 
 // Native Meta (macOS WKWebView messageHandler)
+const isNativeHost = ref(Boolean((window as any).webkit?.messageHandlers?.ferryQuick))
+const nativeMetaSynced = ref(false)
 const accessibilityTrusted = ref(true)
+const expandTapActive = ref(false)
+const expandRuleCount = ref(0)
+const expandPopoverOpen = ref(false)
 const hotkeyLabel = ref('⇧⌘V')
 const nowTick = ref(Date.now())
 const toastMsg = ref('')
@@ -472,10 +477,51 @@ async function triggerCardAction(item: QuickClipItem, mode: 'paste' | 'copy') {
   }
 }
 
+const localKeywordCount = computed(() =>
+  pinned.value.filter(it => (it.keyword || '').trim().length >= 2 && (it.text || '').trim().length > 0).length
+)
+
+const displayExpandRuleCount = computed(() =>
+  nativeMetaSynced.value ? expandRuleCount.value : localKeywordCount.value
+)
+
+const expandStatusMode = computed<'unauthorized' | 'active' | 'inactive'>(() => {
+  if (!accessibilityTrusted.value) return 'unauthorized'
+  if (expandTapActive.value) return 'active'
+  return 'inactive'
+})
+
+const showExpandStatusPill = computed(() => {
+  if (!accessibilityTrusted.value) return true
+  return isNativeHost.value && !searchOpen.value
+})
+
+function toggleExpandPopover() {
+  const next = !expandPopoverOpen.value
+  closeMenus()
+  expandPopoverOpen.value = next
+  if (next) postNative({ action: 'getMeta' })
+}
+
+function triggerOpenAccessibility() {
+  postNative({ action: 'requestAccessibility' })
+  showToast('请在系统设置 → 辅助功能中勾选 Ferry')
+}
+
+function triggerRetryExpandTap() {
+  postNative({ action: 'retryExpandTap' })
+}
+
+function triggerSyncExpandRules() {
+  postNative({ action: 'syncExpandRules' })
+  showToast(`已同步 ${displayExpandRuleCount.value} 条触发词`)
+}
+
 function closeMenus() {
   boardMenu.value = null
   cardMenu.value = null
   filterPopoverOpen.value = false
+  expandPopoverOpen.value = false
 }
 
 function toggleSearch(force?: boolean) {
@@ -670,6 +716,7 @@ function onBoardContextMenu(e: MouseEvent, board: Pinboard) {
   e.preventDefault()
   cardMenu.value = null
   filterPopoverOpen.value = false
+  expandPopoverOpen.value = false
   const x = Math.min(e.clientX, window.innerWidth - 210)
   const y = Math.min(e.clientY, window.innerHeight - 170)
   boardMenu.value = { x: Math.max(8, x), y: Math.max(8, y), board }
@@ -680,6 +727,7 @@ function onCardContextMenu(e: MouseEvent, item: QuickClipItem, idx: number) {
   selectedIdx.value = idx
   boardMenu.value = null
   filterPopoverOpen.value = false
+  expandPopoverOpen.value = false
   const x = Math.min(e.clientX, window.innerWidth - 224)
   const y = Math.min(e.clientY, window.innerHeight - 260)
   cardMenu.value = { x: Math.max(8, x), y: Math.max(8, y), item }
@@ -793,7 +841,7 @@ function onKeyDown(e: KeyboardEvent) {
   // Smart multi-stage Escape
   if (e.key === 'Escape') {
     e.preventDefault()
-    if (boardMenu.value || cardMenu.value || filterPopoverOpen.value) {
+    if (boardMenu.value || cardMenu.value || filterPopoverOpen.value || expandPopoverOpen.value) {
       closeMenus()
     } else if (hasActiveFilter.value) {
       resetFilters()
@@ -1021,9 +1069,19 @@ onMounted(() => {
     renderLimit.value = 16
     if (stripRef.value) stripRef.value.scrollLeft = 0
   }
-  w.__ferryQuickSetMeta = (trusted: boolean, hk: string) => {
+  w.__ferryQuickSetMeta = (trusted: boolean, hk: string, tapActive?: boolean, ruleCount?: number) => {
+    isNativeHost.value = true
+    nativeMetaSynced.value = true
     accessibilityTrusted.value = !!trusted
     if (hk) hotkeyLabel.value = hk
+    if (typeof tapActive === 'boolean') {
+      expandTapActive.value = tapActive
+    } else {
+      expandTapActive.value = !!trusted
+    }
+    if (typeof ruleCount === 'number' && Number.isFinite(ruleCount)) {
+      expandRuleCount.value = Math.max(0, Math.floor(ruleCount))
+    }
   }
   w.__ferryQuickToast = (m: string) => {
     if (m) showToast(m)
@@ -1239,15 +1297,83 @@ onUnmounted(() => {
 
       <!-- Right Controls -->
       <div class="qp-right">
-        <button
-          v-if="!accessibilityTrusted"
-          class="qp-ax-pill"
-          title="授予辅助功能权限后，双击或回车即可自动粘贴回原窗口"
-          @click="postNative({ action: 'requestAccessibility' })"
-        >
-          <ShieldAlert :size="13" />
-          <span>开启自动粘贴</span>
-        </button>
+        <div v-if="showExpandStatusPill" class="qp-expand-wrap" @click.stop>
+          <button
+            class="qp-expand-pill"
+            :class="expandStatusMode"
+            :title="expandStatusMode === 'active'
+              ? `全局打字展开运行中（已加载 ${displayExpandRuleCount} 条触发词）`
+              : expandStatusMode === 'unauthorized'
+                ? '未授予辅助功能权限：点击查看授权引导'
+                : 'CGEventTap 监听未就绪：点击查看状态或重新激活'"
+            @click="toggleExpandPopover"
+          >
+            <ShieldAlert v-if="expandStatusMode === 'unauthorized'" :size="13" />
+            <Zap v-else-if="expandStatusMode === 'inactive'" :size="12" />
+            <span v-else class="qp-status-dot ok" />
+            <span v-if="expandStatusMode === 'unauthorized'">未授权</span>
+            <span v-else-if="expandStatusMode === 'inactive'">展开未就绪</span>
+            <span v-else>{{ displayExpandRuleCount > 0 ? `展开 ${displayExpandRuleCount}` : '展开运行中' }}</span>
+          </button>
+
+          <div v-if="expandPopoverOpen" class="qp-expand-popover">
+            <div class="qp-exp-head">
+              <div class="qp-exp-title">
+                <span class="qp-status-dot" :class="expandStatusMode === 'active' ? 'ok' : 'warn'" />
+                <span>
+                  {{
+                    expandStatusMode === 'active'
+                      ? 'CGEventTap 运行中'
+                      : expandStatusMode === 'unauthorized'
+                        ? '辅助功能未授权'
+                        : 'CGEventTap 未就绪'
+                  }}
+                </span>
+              </div>
+              <span class="qp-exp-count mono">{{ displayExpandRuleCount }} 条规则</span>
+            </div>
+
+            <p v-if="expandStatusMode === 'unauthorized'" class="qp-exp-desc">
+              前往 <strong>系统设置 → 隐私与安全性 → 辅助功能</strong> 勾选 <strong>Ferry</strong>，即可启用双击自动粘贴与全局打字展开（自动跳过密码框）。
+            </p>
+            <p v-else-if="expandStatusMode === 'inactive'" class="qp-exp-desc">
+              已检测到辅助功能权限，但键盘事件监听尚未激活。可尝试重新激活，或在系统设置中取消后重新勾选 Ferry。
+            </p>
+            <p v-else class="qp-exp-desc">
+              在任意输入框敲出收藏板触发词（如 <code class="mono">;mail</code>）即自动原位展开；支持 <code class="mono">&#123;&#123;date&#125;&#125;</code>、<code class="mono">&#123;&#123;time&#125;&#125;</code>、<code class="mono">&#123;&#123;clipboard&#125;&#125;</code>，自动跳过密码框。
+            </p>
+
+            <div class="qp-exp-actions">
+              <template v-if="expandStatusMode === 'unauthorized'">
+                <button class="qp-action-pill primary" @click="triggerOpenAccessibility">
+                  打开辅助功能设置
+                </button>
+                <button class="qp-action-pill muted" @click="postNative({ action: 'getMeta' })">
+                  <RefreshCw :size="12" />
+                  <span>刷新状态</span>
+                </button>
+              </template>
+              <template v-else-if="expandStatusMode === 'inactive'">
+                <button class="qp-action-pill primary" @click="triggerRetryExpandTap">
+                  <Zap :size="12" />
+                  <span>重新激活</span>
+                </button>
+                <button class="qp-action-pill muted" @click="triggerOpenAccessibility">
+                  系统设置
+                </button>
+              </template>
+              <template v-else>
+                <button class="qp-action-pill" @click="triggerSyncExpandRules">
+                  <RefreshCw :size="12" />
+                  <span>同步规则</span>
+                </button>
+                <button class="qp-action-pill muted" @click="expandPopoverOpen = false">
+                  收起
+                </button>
+              </template>
+            </div>
+          </div>
+        </div>
 
         <button
           v-if="activeBoard && !searchOpen"
@@ -1909,19 +2035,108 @@ html.quick-panel-mode #app {
   outline: none;
 }
 
-.qp-ax-pill {
+.qp-expand-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+.qp-expand-pill {
   height: 26px;
   padding: 0 9px;
   border-radius: 7px;
-  border: none;
-  background: rgba(245, 158, 11, 0.18);
-  color: #d97706;
+  border: 1px solid transparent;
   font-size: 11.5px;
   font-weight: 600;
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
   cursor: pointer;
+  white-space: nowrap;
+}
+.qp-expand-pill.active {
+  background: rgba(34, 197, 94, 0.14);
+  border-color: rgba(34, 197, 94, 0.3);
+  color: #16a34a;
+}
+.qp-expand-pill.unauthorized,
+.qp-expand-pill.inactive {
+  background: rgba(245, 158, 11, 0.16);
+  border-color: rgba(245, 158, 11, 0.32);
+  color: #d97706;
+}
+@media (prefers-color-scheme: dark) {
+  .qp-expand-pill.active { color: #4ade80; }
+  .qp-expand-pill.unauthorized,
+  .qp-expand-pill.inactive { color: #fbbf24; }
+}
+.qp-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+.qp-status-dot.ok {
+  background: #22c55e;
+  box-shadow: 0 0 0 2px rgba(34, 197, 94, 0.22);
+}
+.qp-status-dot.warn {
+  background: #f59e0b;
+  box-shadow: 0 0 0 2px rgba(245, 158, 11, 0.24);
+}
+.qp-expand-popover {
+  position: absolute;
+  top: 34px;
+  right: 0;
+  width: 308px;
+  max-width: 82vw;
+  padding: 11px 12px;
+  border-radius: 11px;
+  background: var(--qp-popover);
+  border: 1px solid var(--qp-border);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  z-index: 80;
+}
+.qp-exp-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.qp-exp-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--qp-text);
+}
+.qp-exp-count {
+  font-size: 11px;
+  color: var(--qp-muted);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--qp-pill-bg);
+}
+.qp-exp-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: var(--qp-muted);
+}
+.qp-exp-desc code {
+  padding: 0 3px;
+  border-radius: 3px;
+  background: var(--qp-pill-bg);
+  color: var(--qp-text);
+}
+.qp-exp-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
 }
 .qp-action-pill {
   height: 26px;
