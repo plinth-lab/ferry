@@ -12,6 +12,7 @@
 extern void ferryQuickOnClipCaptured(const char *jsonStr);
 extern void ferryQuickIgnoreTextHash(const char *textStr);
 extern void ferryQuickBumpItem(const char *itemIDStr);
+extern void ferryQuickRefreshExpandRules(void);
 
 @interface FerryQuickPanel : NSPanel
 @end
@@ -43,6 +44,19 @@ static NSMutableSet<NSString *> *gSentIconBundles = nil;
 static EventHotKeyRef gHotKeyRef = NULL;
 static char gHotkeyLabel[32] = "⇧⌘V";
 
+// Lightweight CGEventTap global text expansion state (main-thread owned, zero-lock)
+static CFMachPortRef gExpandTap = NULL;
+static CFRunLoopSourceRef gExpandRunLoopSource = NULL;
+static NSArray<NSDictionary *> *gExpandRules = nil;
+static NSMutableString *gExpandBuf = nil;
+static CFTimeInterval gExpandLastKeyAt = 0;
+static BOOL gExpandingNow = NO;
+static BOOL gSuppressClipObserver = NO;
+static const int64_t kFerrySyntheticTag = 0x464552524558504ELL;
+
+static void ferryEnsureExpandTapOnMain(void);
+static void ferryStopExpandTapOnMain(void);
+
 static void ferryQuickEvalToast(NSString *msg) {
     if (gWebView == nil || msg == nil) return;
     NSString *escaped = [msg stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
@@ -52,8 +66,11 @@ static void ferryQuickEvalToast(NSString *msg) {
 }
 
 static void ferryQuickSyncMetaJS(void) {
-    if (gWebView == nil) return;
     BOOL trusted = AXIsProcessTrusted();
+    if (trusted && gExpandTap == NULL) {
+        ferryEnsureExpandTapOnMain();
+    }
+    if (gWebView == nil) return;
     NSString *js = [NSString stringWithFormat:@"window.__ferryQuickSetMeta && window.__ferryQuickSetMeta(%s, '%s')",
                     trusted ? "true" : "false", gHotkeyLabel];
     [gWebView evaluateJavaScript:js completionHandler:nil];
@@ -174,6 +191,7 @@ static void ferryQuickShowOnMain(void) {
 
     // Zero-flash reveal: order front at alpha=0 so WebKit wakes up and paints the fresh list
     // BEFORE becoming visible; Vue posts readyToReveal right after rAF (with 65ms hard fallback).
+    if (gExpandBuf != nil) [gExpandBuf setString:@""];
     uint64_t seq = ++gRevealSeq;
     [gPanel setLevel:NSPopUpMenuWindowLevel];
     [gPanel setAlphaValue:0.0];
@@ -277,23 +295,337 @@ static void ferryWritePreparedImageToPasteboard(NSData *pngData, NSData *tiffDat
     gLastChangeCount = pb.changeCount;
 }
 
+static void ferryPostTaggedKey(CGEventSourceRef src, CGKeyCode keyCode, CGEventFlags flags, BOOL keyDown) {
+    CGEventRef ev = CGEventCreateKeyboardEvent(src, keyCode, keyDown);
+    if (ev == NULL) return;
+    CGEventSetIntegerValueField(ev, kCGEventSourceUserData, kFerrySyntheticTag);
+    if (flags != 0) {
+        CGEventSetFlags(ev, flags);
+    }
+    CGEventPost(kCGSessionEventTap, ev);
+    CFRelease(ev);
+}
+
 static void ferrySendSyntheticCmdV(void) {
     CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
-    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, true);   // 'v'
-    CGEventRef up   = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, false);
-    if (down != NULL) {
-        CGEventSetFlags(down, kCGEventFlagMaskCommand);
-        CGEventPost(kCGSessionEventTap, down);
-        CFRelease(down);
-    }
+    ferryPostTaggedKey(src, (CGKeyCode)kVK_ANSI_V, kCGEventFlagMaskCommand, YES);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
-        if (up != NULL) {
-            CGEventSetFlags(up, kCGEventFlagMaskCommand);
-            CGEventPost(kCGSessionEventTap, up);
-            CFRelease(up);
-        }
+        ferryPostTaggedKey(src, (CGKeyCode)kVK_ANSI_V, kCGEventFlagMaskCommand, NO);
         if (src != NULL) CFRelease(src);
     });
+}
+
+static NSUInteger ferryComposedCharCount(NSString *str) {
+    if (str == nil || str.length == 0) return 0;
+    __block NSUInteger count = 0;
+    [str enumerateSubstringsInRange:NSMakeRange(0, str.length)
+                            options:(NSStringEnumerationByComposedCharacterSequences | NSStringEnumerationSubstringNotRequired)
+                         usingBlock:^(NSString *sub, NSRange r, NSRange er, BOOL *stop) {
+        count++;
+    }];
+    return count;
+}
+
+static void ferryPopLastComposedChar(NSMutableString *buf) {
+    if (buf == nil || buf.length == 0) return;
+    NSRange lastRange = [buf rangeOfComposedCharacterSequenceAtIndex:(buf.length - 1)];
+    if (lastRange.location != NSNotFound && lastRange.length > 0) {
+        [buf deleteCharactersInRange:lastRange];
+    }
+}
+
+static NSString *ferryExpandTemplateVariables(NSString *tpl, NSString *clipText) {
+    if (tpl == nil) return @"";
+    NSMutableString *out = [tpl mutableCopy];
+    if ([out rangeOfString:@"{{date}}"].location != NSNotFound) {
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        [df setLocale:[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"]];
+        [df setDateFormat:@"yyyy-MM-dd"];
+        NSString *dateStr = [df stringFromDate:[NSDate date]] ?: @"";
+        [df release];
+        [out replaceOccurrencesOfString:@"{{date}}" withString:dateStr options:0 range:NSMakeRange(0, out.length)];
+    }
+    if ([out rangeOfString:@"{{time}}"].location != NSNotFound) {
+        NSDateFormatter *tf = [[NSDateFormatter alloc] init];
+        [tf setLocale:[NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"]];
+        [tf setDateFormat:@"HH:mm"];
+        NSString *timeStr = [tf stringFromDate:[NSDate date]] ?: @"";
+        [tf release];
+        [out replaceOccurrencesOfString:@"{{time}}" withString:timeStr options:0 range:NSMakeRange(0, out.length)];
+    }
+    if ([out rangeOfString:@"{{clipboard}}"].location != NSNotFound) {
+        NSString *clip = clipText ?: @"";
+        [out replaceOccurrencesOfString:@"{{clipboard}}" withString:clip options:0 range:NSMakeRange(0, out.length)];
+    }
+    return [out autorelease];
+}
+
+static void ferryPerformTextExpansionOnMain(NSString *templateText, NSUInteger backspaceCount) {
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSString *origText = [[pb stringForType:NSPasteboardTypeString] copy];
+
+    // Snapshot full pasteboard items & types so images/RTF/plain text are faithfully restored
+    NSMutableArray<NSDictionary<NSString *, NSData *> *> *savedItems = [[NSMutableArray alloc] init];
+    for (NSPasteboardItem *item in pb.pasteboardItems) {
+        NSMutableDictionary<NSString *, NSData *> *typeMap = [NSMutableDictionary dictionary];
+        for (NSPasteboardType t in item.types) {
+            NSData *d = [item dataForType:t];
+            if (d != nil) {
+                typeMap[t] = d;
+            }
+        }
+        if (typeMap.count > 0) {
+            [savedItems addObject:typeMap];
+        }
+    }
+
+    NSString *expanded = [ferryExpandTemplateVariables(templateText, origText) copy];
+    if (origText != nil) [origText release];
+
+    gSuppressClipObserver = YES;
+
+    // 1. Delete the already-typed prefix characters of the trigger keyword (final char was suppressed)
+    if (backspaceCount > 0) {
+        CGEventSourceRef bsSrc = CGEventSourceCreate(kCGEventSourceStatePrivate);
+        for (NSUInteger i = 0; i < backspaceCount; i++) {
+            ferryPostTaggedKey(bsSrc, (CGKeyCode)kVK_Delete, 0, YES);
+            ferryPostTaggedKey(bsSrc, (CGKeyCode)kVK_Delete, 0, NO);
+        }
+        if (bsSrc != NULL) CFRelease(bsSrc);
+    }
+
+    if (expanded.length == 0) {
+        [savedItems release];
+        [expanded release];
+        gSuppressClipObserver = NO;
+        gExpandingNow = NO;
+        return;
+    }
+
+    // 2. Write expanded text to pasteboard without polluting QuickPanel history
+    [pb clearContents];
+    [pb setString:expanded forType:NSPasteboardTypeString];
+    NSInteger writtenCC = pb.changeCount;
+    gIgnoredChangeCount = writtenCC;
+    gLastChangeCount = writtenCC;
+
+    NSString *ignoreCopy = [expanded copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        ferryQuickIgnoreTextHash([ignoreCopy UTF8String]);
+        [ignoreCopy release];
+    });
+
+    // 3. Send tagged synthetic Cmd+V after brief settle so backspaces commit first
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(24 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        ferrySendSyntheticCmdV();
+    });
+
+    // 4. Restore original pasteboard once target app has read Cmd+V (only if untouched by user)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(220 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        NSPasteboard *pb2 = [NSPasteboard generalPasteboard];
+        if (pb2.changeCount == writtenCC) {
+            [pb2 clearContents];
+            if (savedItems.count > 0) {
+                NSMutableArray<NSPasteboardItem *> *restoreObjs = [NSMutableArray arrayWithCapacity:savedItems.count];
+                for (NSDictionary<NSString *, NSData *> *tmap in savedItems) {
+                    NSPasteboardItem *pi = [[NSPasteboardItem alloc] init];
+                    for (NSString *t in tmap) {
+                        [pi setData:tmap[t] forType:t];
+                    }
+                    [restoreObjs addObject:pi];
+                    [pi release];
+                }
+                [pb2 writeObjects:restoreObjs];
+            }
+            gIgnoredChangeCount = pb2.changeCount;
+            gLastChangeCount = pb2.changeCount;
+        }
+        [savedItems release];
+        [expanded release];
+        gSuppressClipObserver = NO;
+        gExpandingNow = NO;
+    });
+}
+
+static CGEventRef ferryExpandEventCallback(CGEventTapProxy proxy, CGEventType type, CGEventRef event, void *refcon) {
+    if (type == kCGEventTapDisabledByTimeout || type == kCGEventTapDisabledByUserInput) {
+        if (gExpandTap != NULL) {
+            CGEventTapEnable(gExpandTap, true);
+        }
+        return event;
+    }
+
+    if (gExpandingNow) {
+        return event;
+    }
+    if (CGEventGetIntegerValueField(event, kCGEventSourceUserData) == kFerrySyntheticTag) {
+        return event;
+    }
+
+    if (type == kCGEventLeftMouseDown || type == kCGEventRightMouseDown) {
+        if (gExpandBuf != nil && gExpandBuf.length > 0) {
+            [gExpandBuf setString:@""];
+        }
+        return event;
+    }
+
+    if (type != kCGEventKeyDown) {
+        return event;
+    }
+    if (gExpandRules == nil || gExpandRules.count == 0) {
+        return event;
+    }
+
+    // Security guard: NEVER inspect or expand inside macOS Secure Event Input (password fields!)
+    if (IsSecureEventInputEnabled()) {
+        if (gExpandBuf != nil && gExpandBuf.length > 0) [gExpandBuf setString:@""];
+        return event;
+    }
+
+    // Self-trigger guard: never expand while typing inside Ferry.app / QuickPanel itself
+    if ((gPanel != nil && [gPanel isVisible]) || [[NSApplication sharedApplication] isActive]) {
+        if (gExpandBuf != nil && gExpandBuf.length > 0) [gExpandBuf setString:@""];
+        return event;
+    }
+
+    // Ignore shortcuts with Cmd / Ctrl / Option modifiers (allow Shift / CapsLock)
+    CGEventFlags flags = CGEventGetFlags(event);
+    if (flags & (kCGEventFlagMaskCommand | kCGEventFlagMaskControl | kCGEventFlagMaskAlternate)) {
+        if (gExpandBuf != nil && gExpandBuf.length > 0) [gExpandBuf setString:@""];
+        return event;
+    }
+
+    if (gExpandBuf == nil) {
+        gExpandBuf = [[NSMutableString alloc] initWithCapacity:64];
+    }
+
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if (gExpandLastKeyAt > 0 && (now - gExpandLastKeyAt) > 4.0) {
+        [gExpandBuf setString:@""];
+    }
+    gExpandLastKeyAt = now;
+
+    CGKeyCode kc = (CGKeyCode)CGEventGetIntegerValueField(event, kCGKeyboardEventKeycode);
+    if (kc == kVK_Delete) {
+        ferryPopLastComposedChar(gExpandBuf);
+        return event;
+    }
+    switch (kc) {
+        case kVK_Return:
+        case kVK_ANSI_KeypadEnter:
+        case kVK_Tab:
+        case kVK_Escape:
+        case kVK_ForwardDelete:
+        case kVK_LeftArrow:
+        case kVK_RightArrow:
+        case kVK_DownArrow:
+        case kVK_UpArrow:
+        case kVK_Home:
+        case kVK_End:
+        case kVK_PageUp:
+        case kVK_PageDown:
+            if (gExpandBuf.length > 0) [gExpandBuf setString:@""];
+            return event;
+        default:
+            break;
+    }
+
+    UniChar chars[8];
+    UniCharCount actualLen = 0;
+    CGEventKeyboardGetUnicodeString(event, 8, &actualLen, chars);
+    if (actualLen == 0) {
+        return event;
+    }
+    if (actualLen == 1 && chars[0] < 0x20) {
+        if (gExpandBuf.length > 0) [gExpandBuf setString:@""];
+        return event;
+    }
+
+    NSString *typed = [[NSString alloc] initWithCharacters:chars length:(NSUInteger)actualLen];
+    [gExpandBuf appendString:typed];
+    if (gExpandBuf.length > 64) {
+        [gExpandBuf deleteCharactersInRange:NSMakeRange(0, gExpandBuf.length - 64)];
+    }
+
+    for (NSDictionary *rule in gExpandRules) {
+        NSString *kw = rule[@"keyword"];
+        NSString *tpl = rule[@"text"];
+        if (kw.length >= 2 && tpl.length > 0 && [gExpandBuf hasSuffix:kw]) {
+            NSUInteger kwChars = ferryComposedCharCount(kw);
+            NSUInteger typedChars = ferryComposedCharCount(typed);
+            NSUInteger bsCount = (kwChars > typedChars) ? (kwChars - typedChars) : 0;
+            [gExpandBuf setString:@""];
+            gExpandingNow = YES;
+            NSString *tplCopy = [tpl copy];
+            [typed release];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                ferryPerformTextExpansionOnMain(tplCopy, bsCount);
+                [tplCopy release];
+            });
+            return NULL; // Suppress final trigger keystroke cleanly (zero flicker!)
+        }
+    }
+
+    [typed release];
+    return event;
+}
+
+static void ferryEnsureExpandTapOnMain(void) {
+    if (gExpandTap != NULL) {
+        CGEventTapEnable(gExpandTap, true);
+        return;
+    }
+    if (!AXIsProcessTrusted()) {
+        return;
+    }
+    if (gExpandBuf == nil) {
+        gExpandBuf = [[NSMutableString alloc] initWithCapacity:64];
+    }
+    CGEventMask mask = CGEventMaskBit(kCGEventKeyDown) |
+                       CGEventMaskBit(kCGEventLeftMouseDown) |
+                       CGEventMaskBit(kCGEventRightMouseDown);
+    gExpandTap = CGEventTapCreate(
+        kCGSessionEventTap,
+        kCGHeadInsertEventTap,
+        kCGEventTapOptionDefault,
+        mask,
+        ferryExpandEventCallback,
+        NULL
+    );
+    if (gExpandTap == NULL) {
+        return;
+    }
+    gExpandRunLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, gExpandTap, 0);
+    if (gExpandRunLoopSource == NULL) {
+        CFMachPortInvalidate(gExpandTap);
+        CFRelease(gExpandTap);
+        gExpandTap = NULL;
+        return;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(), gExpandRunLoopSource, kCFRunLoopCommonModes);
+    CGEventTapEnable(gExpandTap, true);
+}
+
+static void ferryStopExpandTapOnMain(void) {
+    if (gExpandTap != NULL) {
+        CGEventTapEnable(gExpandTap, false);
+        if (gExpandRunLoopSource != NULL) {
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), gExpandRunLoopSource, kCFRunLoopCommonModes);
+            CFRelease(gExpandRunLoopSource);
+            gExpandRunLoopSource = NULL;
+        }
+        CFMachPortInvalidate(gExpandTap);
+        CFRelease(gExpandTap);
+        gExpandTap = NULL;
+    }
+    if (gExpandBuf != nil) {
+        [gExpandBuf release];
+        gExpandBuf = nil;
+    }
+    if (gExpandRules != nil) {
+        [gExpandRules release];
+        gExpandRules = nil;
+    }
 }
 
 // Fast 0.001ms PNG IHDR width/height reader (avoids decoding 3K Retina bitmaps on capture!)
@@ -489,6 +821,8 @@ static NSString *ferryEncodeAppIconPNG(NSRunningApplication *app) {
         }
     } else if ([action isEqualToString:@"getMeta"]) {
         ferryQuickSyncMetaJS();
+    } else if ([action isEqualToString:@"syncExpandRules"]) {
+        ferryQuickRefreshExpandRules();
     }
 }
 
@@ -503,6 +837,9 @@ static NSString *ferryEncodeAppIconPNG(NSRunningApplication *app) {
 }
 
 - (void)handleExternalSpaceOrAppChange:(NSNotification *)note {
+    if (gExpandBuf != nil && gExpandBuf.length > 0) {
+        [gExpandBuf setString:@""];
+    }
     if (gPanel == nil || ![gPanel isVisible]) return;
     NSString *name = note.name;
     // Space switch, screen sleep, or session lock ALWAYS dismiss immediately
@@ -519,6 +856,7 @@ static NSString *ferryEncodeAppIconPNG(NSRunningApplication *app) {
 }
 
 - (void)pollPasteboard:(NSTimer *)timer {
+    if (gSuppressClipObserver) return;
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
     NSInteger cc = pb.changeCount;
     if (cc == gLastChangeCount) return;
@@ -677,6 +1015,7 @@ void ferryQuickStart(const char *panelURL) {
         [[NSNotificationCenter defaultCenter] addObserver:gController selector:@selector(handleExternalSpaceOrAppChange:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
 
         ferryRegisterGlobalHotkey();
+        ferryEnsureExpandTapOnMain();
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             ferryQuickEnsurePanel();
         });
@@ -701,9 +1040,41 @@ void ferryQuickHide(void) {
     dispatch_async(dispatch_get_main_queue(), ^{ ferryQuickHideOnMain(); });
 }
 
+void ferryQuickSetExpandRules(const char *rulesJSON) {
+    if (rulesJSON == NULL) return;
+    NSString *jsonStr = [[NSString alloc] initWithUTF8String:rulesJSON];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSData *d = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+        [jsonStr release];
+        if (d == nil) return;
+        id parsed = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+        if (![parsed isKindOfClass:[NSArray class]]) return;
+        NSArray *arr = (NSArray *)parsed;
+        NSMutableArray<NSDictionary *> *clean = [NSMutableArray arrayWithCapacity:arr.count];
+        for (id obj in arr) {
+            if (![obj isKindOfClass:[NSDictionary class]]) continue;
+            NSString *kw = [obj objectForKey:@"keyword"];
+            NSString *tx = [obj objectForKey:@"text"];
+            if ([kw isKindOfClass:[NSString class]] && [tx isKindOfClass:[NSString class]] && kw.length >= 2 && tx.length > 0) {
+                [clean addObject:@{@"keyword": kw, @"text": tx}];
+            }
+        }
+        if (gExpandRules != nil) [gExpandRules release];
+        gExpandRules = [clean copy];
+        if (gExpandRules.count > 0 && gExpandTap == NULL && AXIsProcessTrusted()) {
+            ferryEnsureExpandTapOnMain();
+        }
+    });
+}
+
+int ferryQuickExpandTapActive(void) {
+    return (gExpandTap != NULL && CGEventTapIsEnabled(gExpandTap)) ? 1 : 0;
+}
+
 void ferryQuickTeardown(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         ferryQuickStopMouseMonitor();
+        ferryStopExpandTapOnMain();
         if (gHotKeyRef != NULL) {
             UnregisterEventHotKey(gHotKeyRef);
             gHotKeyRef = NULL;

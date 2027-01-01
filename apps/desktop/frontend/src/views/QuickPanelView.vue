@@ -20,6 +20,7 @@ interface QuickClipItem {
   kind: 'text' | 'link' | 'image' | 'file'
   title?: string
   text?: string
+  keyword?: string
   char_count?: number
   image_id?: string
   width?: number
@@ -111,6 +112,7 @@ const editModal = ref<{
   itemId?: string
   boardId?: string
   title: string
+  keyword: string
   text: string
 } | null>(null)
 
@@ -235,6 +237,7 @@ function matchesItemTokens(it: QuickClipItem, tokens: string[]): boolean {
   if (!cached || cached.bName !== bName) {
     const hay = [
       it.title,
+      it.keyword,
       it.text,
       it.file_name,
       it.file_path,
@@ -582,6 +585,7 @@ async function deleteItem(item: QuickClipItem) {
   try {
     await api(`/api/connect/quick/items/${encodeURIComponent(item.id)}`, { method: 'DELETE' })
     await loadState()
+    notifyNativeExpandSync()
   } catch (e: any) {
     showToast(e.message || '删除失败')
   }
@@ -597,12 +601,24 @@ async function clearHistory() {
   }
 }
 
+function notifyNativeExpandSync() {
+  try {
+    ;(window as any).webkit?.messageHandlers?.ferryQuick?.postMessage({ action: 'syncExpandRules' })
+  } catch {}
+}
+
+function insertModalVariable(token: string) {
+  if (!editModal.value) return
+  editModal.value.text += token
+}
+
 function openEditModal(item: QuickClipItem) {
   closeMenus()
   editModal.value = {
     mode: 'edit',
     itemId: item.id,
     title: item.title || '',
+    keyword: item.keyword || '',
     text: item.text || '',
   }
 }
@@ -614,6 +630,7 @@ function openCreateSnippetModal() {
     mode: 'create',
     boardId: activeBoard.value.id,
     title: '',
+    keyword: '',
     text: '',
   }
 }
@@ -621,6 +638,7 @@ function openCreateSnippetModal() {
 async function saveEditModal() {
   const m = editModal.value
   if (!m) return
+  const cleanKw = m.keyword.replace(/[\r\n\t]/g, '').trim().slice(0, 32)
   try {
     if (m.mode === 'create' && m.boardId) {
       if (!m.text.trim()) return showToast('请输入片段内容')
@@ -629,17 +647,20 @@ async function saveEditModal() {
         body: JSON.stringify({
           pinboard_id: m.boardId,
           title: m.title.trim(),
+          keyword: cleanKw,
           text: m.text,
         }),
       })
     } else if (m.mode === 'edit' && m.itemId) {
       await api(`/api/connect/quick/items/${encodeURIComponent(m.itemId)}`, {
         method: 'PATCH',
-        body: JSON.stringify({ title: m.title.trim(), text: m.text }),
+        body: JSON.stringify({ title: m.title.trim(), keyword: cleanKw, text: m.text }),
       })
     }
     editModal.value = null
     await loadState()
+    notifyNativeExpandSync()
+    if (cleanKw) showToast(`已保存 · 触发词 ${cleanKw} 已生效`)
   } catch (e: any) {
     showToast(e.message || '保存失败')
   }
@@ -1067,7 +1088,7 @@ onUnmounted(() => {
               ref="searchInputRef"
               v-model="searchQuery"
               class="qp-search-input"
-              placeholder="搜文字、链接、文件名（支持多词空格）..."
+              placeholder="搜文字、链接、触发词、文件名（支持多词空格）..."
               @compositionstart="isComposing = true"
               @compositionend="isComposing = false"
               @keydown.backspace="onSearchBackspace"
@@ -1395,6 +1416,17 @@ onUnmounted(() => {
             <template v-else>
               {{ item.char_count || (item.text?.length || 0) }} 个字符
             </template>
+            <span
+              v-if="item.keyword"
+              class="qp-kw-badge mono"
+              :title="`全局打字触发词：输入 ${item.keyword} 自动展开`"
+            >
+              <template v-if="searchTokens.length === 0">{{ item.keyword }}</template>
+              <template v-else v-for="(p, pi) in highlightParts(item.keyword)" :key="pi">
+                <mark v-if="p.hit" class="qp-hl">{{ p.text }}</mark>
+                <template v-else>{{ p.text }}</template>
+              </template>
+            </span>
             <template v-if="!itemPinboard(item) && (item.source_app || item.source_device)">
               · {{ item.source_app || item.source_device }}
             </template>
@@ -1462,7 +1494,7 @@ onUnmounted(() => {
       </button>
       <button v-if="cardMenu.item.kind === 'text' || cardMenu.item.kind === 'link'" class="qp-ctx-item" @click="openEditModal(cardMenu.item)">
         <Pencil :size="13" />
-        <span>编辑标题与内容</span>
+        <span>编辑标题与触发词</span>
       </button>
       <template v-if="boards.length > 0">
         <div class="qp-ctx-sep" />
@@ -1488,14 +1520,36 @@ onUnmounted(() => {
     <div v-if="editModal" class="qp-modal-backdrop" @click.self="editModal = null">
       <div class="qp-modal">
         <div class="qp-modal-head">
-          <span>{{ editModal.mode === 'create' ? '新建固定片段' : '编辑片段标题与内容' }}</span>
+          <span>{{ editModal.mode === 'create' ? '新建固定片段' : '编辑片段与打字触发词' }}</span>
           <button class="qp-icon-btn" @click="editModal = null"><X :size="14" /></button>
         </div>
-        <input v-model="editModal.title" class="qp-modal-input" placeholder="自定义标题（可选，如 SSH 生产机）" />
-        <textarea v-model="editModal.text" class="qp-modal-textarea mono" rows="4" placeholder="片段正文或命令..." />
+        <div class="qp-modal-row">
+          <input v-model="editModal.title" class="qp-modal-input" placeholder="自定义标题（可选，如 公司邮箱）" />
+          <input
+            v-model="editModal.keyword"
+            class="qp-modal-input qp-modal-kw mono"
+            maxlength="32"
+            placeholder="触发词（如 ;mail）"
+            title="任意应用敲出此触发词自动展开（建议 ; 或 / 开头）"
+          />
+        </div>
+        <textarea
+          v-model="editModal.text"
+          class="qp-modal-textarea mono"
+          rows="3"
+          placeholder="片段正文或命令（支持 {{date}} {{time}} {{clipboard}}）..."
+        />
         <div class="qp-modal-foot">
-          <button class="qp-action-pill muted" @click="editModal = null">取消</button>
-          <button class="qp-action-pill primary" @click="saveEditModal">保存</button>
+          <div class="qp-modal-vars">
+            <span class="qp-var-lbl">变量:</span>
+            <button type="button" class="qp-var-chip" @click="insertModalVariable('{{date}}')">+日期</button>
+            <button type="button" class="qp-var-chip" @click="insertModalVariable('{{time}}')">+时间</button>
+            <button type="button" class="qp-var-chip" @click="insertModalVariable('{{clipboard}}')">+剪贴板</button>
+          </div>
+          <div class="qp-modal-actions">
+            <button class="qp-action-pill muted" @click="editModal = null">取消</button>
+            <button class="qp-action-pill primary" @click="saveEditModal">保存</button>
+          </div>
         </div>
       </div>
     </div>
@@ -2261,17 +2315,42 @@ html.quick-panel-mode #app {
   justify-content: center;
   z-index: 90;
 }
+.qp-kw-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  margin-left: 5px;
+  border-radius: 5px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #0a84ff;
+  background: rgba(10, 132, 255, 0.12);
+  border: 1px solid rgba(10, 132, 255, 0.28);
+  max-width: 96px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
 .qp-modal {
-  width: 440px;
+  width: 470px;
   max-width: 92vw;
   background: var(--qp-card);
   border: 1px solid var(--qp-border);
   border-radius: 12px;
-  padding: 14px;
+  padding: 12px 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 8px;
   box-shadow: 0 14px 36px rgba(0, 0, 0, 0.25);
+}
+.qp-modal-row {
+  display: flex;
+  gap: 8px;
+}
+.qp-modal-kw {
+  width: 168px;
+  flex-shrink: 0;
 }
 .qp-modal-head {
   display: flex;
@@ -2296,7 +2375,34 @@ html.quick-panel-mode #app {
 }
 .qp-modal-foot {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.qp-modal-vars {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+.qp-var-lbl {
+  font-size: 11px;
+  color: var(--qp-muted);
+}
+.qp-var-chip {
+  border: 1px solid var(--qp-border);
+  background: var(--qp-pill-bg);
+  color: var(--qp-text);
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+  cursor: pointer;
+}
+.qp-var-chip:hover {
+  background: var(--qp-pill-active);
+}
+.qp-modal-actions {
+  display: flex;
+  align-items: center;
   gap: 8px;
 }
 </style>

@@ -12,22 +12,32 @@ import "C"
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/url"
+	"sort"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 	"unsafe"
 )
 
 var (
-	baseURLMu  sync.RWMutex
-	daemonBase = "http:" + "//127.0.0.1:19090"
-	httpClient = &http.Client{Timeout: 6 * time.Second}
-	fastClient = &http.Client{Timeout: 400 * time.Millisecond}
-	hbStopOnce sync.Once
-	hbStopCh   = make(chan struct{})
+	baseURLMu           sync.RWMutex
+	daemonBase          = "http:" + "//127.0.0.1:19090"
+	httpClient          = &http.Client{Timeout: 6 * time.Second}
+	fastClient          = &http.Client{Timeout: 800 * time.Millisecond}
+	hbStopOnce          sync.Once
+	hbStopCh            = make(chan struct{})
+	expandRulesMu       sync.Mutex
+	lastExpandRulesJSON string
 )
+
+type expandRulePayload struct {
+	Keyword string `json:"keyword"`
+	Text    string `json:"text"`
+}
 
 //export ferryQuickOnClipCaptured
 func ferryQuickOnClipCaptured(jsonStr *C.char) {
@@ -48,7 +58,6 @@ func ferryQuickOnClipCaptured(jsonStr *C.char) {
 		}
 	}(raw)
 }
-
 
 //export ferryQuickIgnoreTextHash
 func ferryQuickIgnoreTextHash(textStr *C.char) {
@@ -90,6 +99,85 @@ func ferryQuickBumpItem(itemIDStr *C.char) {
 	}
 }
 
+//export ferryQuickRefreshExpandRules
+func ferryQuickRefreshExpandRules() {
+	go SyncExpandRules()
+}
+
+// SyncExpandRules fetches pinned snippets with trigger keywords from daemon and updates the native CGEventTap matcher.
+func SyncExpandRules() {
+	baseURLMu.RLock()
+	base := daemonBase
+	baseURLMu.RUnlock()
+
+	resp, err := fastClient.Get(base + "/api/connect/quick/state")
+	if err != nil || resp == nil {
+		return
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK {
+		return
+	}
+
+	var snap struct {
+		Pinned []struct {
+			Keyword string `json:"keyword"`
+			Text    string `json:"text"`
+		} `json:"pinned"`
+	}
+	if err := json.Unmarshal(body, &snap); err != nil {
+		return
+	}
+
+	seen := make(map[string]struct{}, len(snap.Pinned))
+	rules := make([]expandRulePayload, 0, len(snap.Pinned))
+	for _, it := range snap.Pinned {
+		kw := strings.TrimSpace(it.Keyword)
+		if utf8.RuneCountInString(kw) < 2 || strings.TrimSpace(it.Text) == "" {
+			continue
+		}
+		if _, dup := seen[kw]; dup {
+			continue
+		}
+		seen[kw] = struct{}{}
+		rules = append(rules, expandRulePayload{
+			Keyword: kw,
+			Text:    it.Text,
+		})
+	}
+	// Longest keyword first so more specific triggers always take precedence
+	sort.SliceStable(rules, func(i, j int) bool {
+		ri := utf8.RuneCountInString(rules[i].Keyword)
+		rj := utf8.RuneCountInString(rules[j].Keyword)
+		if ri != rj {
+			return ri > rj
+		}
+		return rules[i].Keyword < rules[j].Keyword
+	})
+
+	rawRules, err := json.Marshal(rules)
+	if err != nil {
+		return
+	}
+	nextJSON := string(rawRules)
+
+	expandRulesMu.Lock()
+	unchanged := (nextJSON == lastExpandRulesJSON)
+	if !unchanged {
+		lastExpandRulesJSON = nextJSON
+	}
+	expandRulesMu.Unlock()
+
+	if unchanged {
+		return
+	}
+
+	cs := C.CString(nextJSON)
+	defer C.free(unsafe.Pointer(cs))
+	C.ferryQuickSetExpandRules(cs)
+}
+
 func Start(daemonURL string) {
 	base := strings.TrimRight(strings.TrimSpace(daemonURL), "/")
 	if base == "" {
@@ -104,7 +192,7 @@ func Start(daemonURL string) {
 	defer C.free(unsafe.Pointer(cs))
 	C.ferryQuickStart(cs)
 
-	// Tell daemon Ferry.app native observer is alive so daemon skips launchctl/sudo/pbpaste forks
+	// Tell daemon Ferry.app native observer is alive (zero-fork) & keep CGEventTap expand rules in sync
 	go func() {
 		ping := func() {
 			baseURLMu.RLock()
@@ -116,14 +204,20 @@ func Start(daemonURL string) {
 			}
 		}
 		ping()
-		tk := time.NewTicker(20 * time.Second)
-		defer tk.Stop()
+		SyncExpandRules()
+
+		hbTicker := time.NewTicker(20 * time.Second)
+		ruleTicker := time.NewTicker(8 * time.Second)
+		defer hbTicker.Stop()
+		defer ruleTicker.Stop()
 		for {
 			select {
 			case <-hbStopCh:
 				return
-			case <-tk.C:
+			case <-hbTicker.C:
 				ping()
+			case <-ruleTicker.C:
+				SyncExpandRules()
 			}
 		}
 	}()
@@ -149,6 +243,10 @@ func Hide()   { C.ferryQuickHide() }
 func Stop() {
 	hbStopOnce.Do(func() { close(hbStopCh) })
 	C.ferryQuickTeardown()
+}
+
+func ExpandTapActive() bool {
+	return C.ferryQuickExpandTapActive() != 0
 }
 
 func HotkeyLabel() string {

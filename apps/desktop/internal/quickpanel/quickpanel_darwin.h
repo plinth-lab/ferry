@@ -7,6 +7,8 @@ void ferryQuickShow(void);
 void ferryQuickHide(void);
 void ferryQuickTeardown(void);
 void ferryQuickCopyImageURL(const char *imageURL);
+void ferryQuickSetExpandRules(const char *rulesJSON);
+int ferryQuickExpandTapActive(void);
 int ferryQuickAccessibilityGranted(void);
 const char *ferryQuickHotkeyLabel(void);
 
