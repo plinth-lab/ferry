@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 DIST := dist
 FERRY_CODESIGN_ID ?= -
 
-.PHONY: frontend build build-desktop install-local test clean
+.PHONY: frontend build build-relay build-desktop install-local test clean
 
 frontend:
 	cd apps/desktop/frontend && npm run build
@@ -17,6 +17,10 @@ frontend:
 build: frontend
 	@mkdir -p $(DIST)
 	CGO_ENABLED=0 $(GO) build -trimpath -tags "$(TAGS)" -ldflags "$(LDFLAGS)" -o $(DIST)/$(APP) ./cmd/ferry
+
+build-relay:
+	@mkdir -p $(DIST)
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(DIST)/ferry-relay ./cmd/ferry-relay
 
 build-desktop: frontend
 	cd apps/desktop && mkdir -p build/bin/Ferry.app/Contents/MacOS build/bin/Ferry.app/Contents/Resources && cp -f build/darwin/iconfile.icns build/bin/Ferry.app/Contents/Resources/iconfile.icns && CGO_ENABLED=1 CGO_LDFLAGS="-framework UniformTypeIdentifiers" $(GO) build -tags "desktop,production" -ldflags "-s -w" -o build/bin/Ferry.app/Contents/MacOS/Ferry . && codesign --force --deep --sign "$(FERRY_CODESIGN_ID)" build/bin/Ferry.app

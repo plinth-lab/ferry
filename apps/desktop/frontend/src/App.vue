@@ -16,6 +16,7 @@ import {
   Activity,
   Bot,
   Bug,
+  Cable,
   Cloud,
   Compass,
   Copy,
@@ -36,12 +37,13 @@ import ProfilesView from './views/ProfilesView.vue'
 import ConnectionsView from './views/ConnectionsView.vue'
 import CaptureView from './views/CaptureView.vue'
 import DevToolsView from './views/DevToolsView.vue'
+import TunnelView from './views/TunnelView.vue'
 import DevicesView from './views/DevicesView.vue'
 import CloudSyncView from './views/CloudSyncView.vue'
 import McpView from './views/McpView.vue'
 import SettingsView from './views/SettingsView.vue'
 
-type ViewKey = 'proxies' | 'routing' | 'profiles' | 'connections' | 'devices' | 'cloudsync' | 'capture' | 'devtools' | 'mcp' | 'settings'
+type ViewKey = 'proxies' | 'routing' | 'profiles' | 'connections' | 'devices' | 'cloudsync' | 'capture' | 'devtools' | 'tunnel' | 'mcp' | 'settings'
 
 const isMac = /mac/i.test(navigator.platform || navigator.userAgent)
 const sysDark = ref(window.matchMedia?.('(prefers-color-scheme: dark)').matches ?? true)
@@ -108,6 +110,7 @@ const VIEW_COMPONENTS: Record<ViewKey, any> = {
   cloudsync: markRaw(CloudSyncView),
   capture: markRaw(CaptureView),
   devtools: markRaw(DevToolsView),
+  tunnel: markRaw(TunnelView),
   mcp: markRaw(McpView),
   settings: markRaw(SettingsView),
 }
@@ -121,6 +124,7 @@ const VIEW_TITLES: Record<ViewKey, string> = {
   cloudsync: '云同步',
   capture: '抓包与断点',
   devtools: '环境与端口',
+  tunnel: '内网穿透',
   mcp: 'AI & MCP',
   settings: '设置',
 }
@@ -530,10 +534,10 @@ onUnmounted(() => {
             </button>
 
             <button class="nav-sec nav-sec-btn" @click="devExpanded = !devExpanded">
-              <span>开发者工具 {{ devExpanded || activeView === 'capture' || activeView === 'devtools' ? '▾' : '▸' }}</span>
+              <span>开发者工具 {{ devExpanded || activeView === 'capture' || activeView === 'devtools' || activeView === 'tunnel' ? '▾' : '▸' }}</span>
             </button>
             <button
-              v-if="devExpanded || activeView === 'capture' || activeView === 'devtools'"
+              v-if="devExpanded || activeView === 'capture' || activeView === 'devtools' || activeView === 'tunnel'"
               class="nav-item"
               :class="{ active: activeView === 'capture' }"
               @click="activeView = 'capture'"
@@ -542,12 +546,21 @@ onUnmounted(() => {
               <span v-if="status?.mitm?.flow_count" class="nav-badge">{{ status.mitm.flow_count }}</span>
             </button>
             <button
-              v-if="devExpanded || activeView === 'capture' || activeView === 'devtools'"
+              v-if="devExpanded || activeView === 'capture' || activeView === 'devtools' || activeView === 'tunnel'"
               class="nav-item"
               :class="{ active: activeView === 'devtools' }"
               @click="activeView = 'devtools'"
             >
               <Layers :size="15" /><span>环境与端口</span>
+            </button>
+            <button
+              v-if="devExpanded || activeView === 'capture' || activeView === 'devtools' || activeView === 'tunnel'"
+              class="nav-item"
+              :class="{ active: activeView === 'tunnel' }"
+              @click="activeView = 'tunnel'"
+            >
+              <Cable :size="15" /><span>内网穿透</span>
+              <span v-if="status?.tunnel?.state === 'connected'" class="nav-badge">{{ status?.tunnel?.rules?.filter((r: any) => r.status === 'active').length || 'ON' }}</span>
             </button>
 
             <div class="nav-spacer"></div>

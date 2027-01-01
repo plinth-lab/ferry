@@ -57,6 +57,7 @@ type ConfigSnapshot struct {
 	HostsEnabled      bool                  `json:"hosts_enabled"`
 	Hosts             map[string]string     `json:"hosts,omitempty"`
 	HostsProfiles     []config.HostsProfile `json:"hosts_profiles,omitempty"`
+	Tunnel            *config.TunnelConfig  `json:"tunnel,omitempty"`
 	ActiveProfileID   string               `json:"active_profile_id"`
 	EnabledProfileIDs []string             `json:"enabled_profile_ids,omitempty"`
 	Profiles          []SyncProfilePayload `json:"profiles"`

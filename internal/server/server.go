@@ -25,6 +25,7 @@ import (
 	"ferry/internal/profile"
 	cloudsync "ferry/internal/sync"
 	"ferry/internal/sysproxy"
+	"ferry/internal/tunnel"
 	"ferry/web"
 )
 
@@ -35,6 +36,7 @@ type Server struct {
 	profiles          *profile.Manager
 	mitm              *mitm.Manager
 	connect           *connect.Manager
+	tunnel            *tunnel.Manager
 	syncMgr           *cloudsync.Manager
 	mcpSrv            *mcp.Server
 	execPath          string
@@ -44,13 +46,14 @@ type Server struct {
 	httpServer        *http.Server
 }
 
-func New(store *config.Store, engine *core.Engine, profiles *profile.Manager, mitmMgr *mitm.Manager, connectMgr *connect.Manager, execPath, version string, onSysProxyChanged func(bool), onRestartRequested func()) *Server {
+func New(store *config.Store, engine *core.Engine, profiles *profile.Manager, mitmMgr *mitm.Manager, connectMgr *connect.Manager, tunnelMgr *tunnel.Manager, execPath, version string, onSysProxyChanged func(bool), onRestartRequested func()) *Server {
 	s := &Server{
 		store:             store,
 		engine:            engine,
 		profiles:          profiles,
 		mitm:              mitmMgr,
 		connect:           connectMgr,
+		tunnel:            tunnelMgr,
 		syncMgr:           cloudsync.NewManager(store, engine, runtime.GOOS),
 		mcpSrv:            mcp.NewServer(store, engine, mitmMgr, version),
 		execPath:          execPath,
@@ -58,9 +61,14 @@ func New(store *config.Store, engine *core.Engine, profiles *profile.Manager, mi
 		onSysProxyChanged:  onSysProxyChanged,
 		onRestartRequested: onRestartRequested,
 	}
-	if s.syncMgr != nil && s.connect != nil {
+	if s.syncMgr != nil {
 		s.syncMgr.SetOnApplied(func() {
-			s.connect.ReloadQuickState()
+			if s.connect != nil {
+				s.connect.ReloadQuickState()
+			}
+			if s.tunnel != nil {
+				_ = s.tunnel.Sync()
+			}
 		})
 	}
 	mux := http.NewServeMux()
@@ -150,6 +158,12 @@ func New(store *config.Store, engine *core.Engine, profiles *profile.Manager, mi
 	mux.HandleFunc("/api/devtools/ports", s.handleDevToolsPorts)
 	mux.HandleFunc("/api/devtools/ports/sentinel", s.handleDevToolsSentinelPorts)
 	mux.HandleFunc("/api/devtools/ports/kill", s.handleDevToolsPortKill)
+	mux.HandleFunc("/api/tunnel/status", s.handleTunnelStatus)
+	mux.HandleFunc("/api/tunnel/config", s.handleTunnelConfig)
+	mux.HandleFunc("/api/tunnel/test", s.handleTunnelTest)
+	mux.HandleFunc("/api/tunnel/reconnect", s.handleTunnelReconnect)
+	mux.HandleFunc("/api/tunnel/rules", s.handleTunnelRules)
+	mux.HandleFunc("/api/tunnel/rules/", s.handleTunnelRuleAction)
 	mux.Handle("/mcp", s.mcpSrv)
 	mux.Handle("/mihomo/", s.mihomoProxyHandler())
 
@@ -308,6 +322,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	st := s.store.Get()
 	st.ControllerSecret = "" // never expose controller secret to browser; /mihomo/* injects it
+	st.Tunnel.Token = ""     // never expose relay token in status payload
 	sp, _ := sysproxy.Status()
 	as, _ := autostart.Status()
 	var mitmStatus any
@@ -317,6 +332,10 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	var connectStatus any
 	if s.connect != nil {
 		connectStatus = s.connect.Status()
+	}
+	var tunnelStatus any
+	if s.tunnel != nil {
+		tunnelStatus = s.tunnel.Status()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -329,6 +348,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		"engine":    s.engine.Status(),
 		"mitm":      mitmStatus,
 		"connect":   connectStatus,
+		"tunnel":    tunnelStatus,
 		"tun_hint":  core.TunPrivilegeHint(s.execPath),
 		"settings":  st,
 		"sysproxy":  sp,

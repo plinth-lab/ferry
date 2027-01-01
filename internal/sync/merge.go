@@ -61,6 +61,7 @@ func CaptureSnapshot(st *config.Store) ConfigSnapshot {
 		HostsEnabled:      cfg.HostsEnabled,
 		Hosts:             cloneMap(cfg.Hosts),
 		HostsProfiles:     cloneHostsProfiles(cfg.HostsProfiles),
+		Tunnel:            cloneTunnelConfig(cfg.Tunnel),
 		ActiveProfileID:   cfg.ActiveProfileID,
 		EnabledProfileIDs: append([]string(nil), cfg.EnabledProfileIDs...),
 		Profiles:          profs,
@@ -257,6 +258,7 @@ func ThreeWayMerge(base *ConfigSnapshot, local, remote ConfigSnapshot) ConfigSna
 	out.ServiceRoutes = mergeStringMap3Way(baseMap(base, true), local.ServiceRoutes, remote.ServiceRoutes)
 	out.Hosts = mergeStringMap3Way(baseMap(base, false), local.Hosts, remote.Hosts)
 	out.HostsProfiles = mergeHostsProfiles3Way(base, local.HostsProfiles, remote.HostsProfiles, tombstones, addTomb, now)
+	out.Tunnel = mergeTunnelConfig3Way(base, local.Tunnel, remote.Tunnel, tombstones, addTomb, now)
 
 	// Scalar toggles: if local diverged from base while remote matched base, keep local
 	if base != nil {
@@ -549,6 +551,33 @@ func ApplySnapshot(st *config.Store, snap ConfigSnapshot, strategy string) error
 				cfg.HostsProfiles = cloneHostsProfiles(snap.HostsProfiles)
 				config.SyncHostsFromProfiles(cfg)
 			}
+			if snap.Tunnel != nil {
+				if cfg.Tunnel.ServerAddr == "" && snap.Tunnel.ServerAddr != "" {
+					cfg.Tunnel.ServerAddr = snap.Tunnel.ServerAddr
+					cfg.Tunnel.Token = snap.Tunnel.Token
+					cfg.Tunnel.UseTLS = snap.Tunnel.UseTLS
+					cfg.Tunnel.InsecureSkipVerify = snap.Tunnel.InsecureSkipVerify
+					cfg.Tunnel.ServerName = snap.Tunnel.ServerName
+					cfg.Tunnel.BaseDomain = snap.Tunnel.BaseDomain
+				}
+				if len(snap.Tunnel.Rules) > 0 {
+					byID := make(map[string]int, len(cfg.Tunnel.Rules))
+					for i, r := range cfg.Tunnel.Rules {
+						byID[r.ID] = i
+					}
+					for _, nr := range snap.Tunnel.Rules {
+						if idx, ok := byID[nr.ID]; ok {
+							cfg.Tunnel.Rules[idx] = nr
+						} else {
+							byID[nr.ID] = len(cfg.Tunnel.Rules)
+							cfg.Tunnel.Rules = append(cfg.Tunnel.Rules, nr)
+						}
+					}
+				}
+			}
+			if snap.Tunnel != nil {
+				cfg.Tunnel = *cloneTunnelConfig(*snap.Tunnel)
+			}
 			cfg.CustomRoutes = append([]config.RouteRule(nil), snap.CustomRoutes...)
 			cfg.CustomGroups = append([]config.CustomGroup(nil), snap.CustomGroups...)
 			cfg.ServiceRoutes = cloneMap(snap.ServiceRoutes)
@@ -815,4 +844,124 @@ func mergeHostsProfiles3Way(
 		pick(hp.ID)
 	}
 	return out
+}
+
+
+func cloneTunnelConfig(in config.TunnelConfig) *config.TunnelConfig {
+	if !in.Enabled && in.ServerAddr == "" && in.Token == "" && len(in.Rules) == 0 {
+		return nil
+	}
+	cp := in
+	if in.Rules != nil {
+		cp.Rules = append([]config.TunnelRule(nil), in.Rules...)
+	}
+	return &cp
+}
+
+func mergeTunnelConfig3Way(
+	base *ConfigSnapshot,
+	local, remote *config.TunnelConfig,
+	tombstones map[string]int64,
+	addTomb func(string, int64),
+	now int64,
+) *config.TunnelConfig {
+	if local == nil && remote == nil {
+		return nil
+	}
+	var out config.TunnelConfig
+	if remote != nil {
+		out = *remote
+	} else if local != nil {
+		out = *local
+	}
+	var baseCfg *config.TunnelConfig
+	if base != nil {
+		baseCfg = base.Tunnel
+	}
+	if local != nil && remote != nil && baseCfg != nil {
+		if local.ServerAddr != baseCfg.ServerAddr && remote.ServerAddr == baseCfg.ServerAddr {
+			out.ServerAddr = local.ServerAddr
+		}
+		if local.Token != baseCfg.Token && remote.Token == baseCfg.Token {
+			out.Token = local.Token
+		}
+		if local.UseTLS != baseCfg.UseTLS && remote.UseTLS == baseCfg.UseTLS {
+			out.UseTLS = local.UseTLS
+		}
+		if local.InsecureSkipVerify != baseCfg.InsecureSkipVerify && remote.InsecureSkipVerify == baseCfg.InsecureSkipVerify {
+			out.InsecureSkipVerify = local.InsecureSkipVerify
+		}
+		if local.ServerName != baseCfg.ServerName && remote.ServerName == baseCfg.ServerName {
+			out.ServerName = local.ServerName
+		}
+		if local.BaseDomain != baseCfg.BaseDomain && remote.BaseDomain == baseCfg.BaseDomain {
+			out.BaseDomain = local.BaseDomain
+		}
+		if local.Enabled != baseCfg.Enabled && remote.Enabled == baseCfg.Enabled {
+			out.Enabled = local.Enabled
+		}
+	}
+
+	baseRules := map[string]config.TunnelRule{}
+	if baseCfg != nil {
+		for _, r := range baseCfg.Rules {
+			baseRules[r.ID] = r
+		}
+	}
+	localRules := map[string]config.TunnelRule{}
+	if local != nil {
+		for _, r := range local.Rules {
+			localRules[r.ID] = r
+		}
+	}
+	remoteRules := map[string]config.TunnelRule{}
+	if remote != nil {
+		for _, r := range remote.Rules {
+			remoteRules[r.ID] = r
+		}
+	}
+	for id := range baseRules {
+		if _, ok := localRules[id]; !ok {
+			addTomb("tunnel_rule:"+id, now)
+		}
+		if _, ok := remoteRules[id]; !ok {
+			addTomb("tunnel_rule:"+id, now)
+		}
+	}
+	seen := map[string]bool{}
+	var mergedRules []config.TunnelRule
+	pick := func(id string) {
+		if seen[id] {
+			return
+		}
+		seen[id] = true
+		if _, dead := tombstones["tunnel_rule:"+id]; dead {
+			return
+		}
+		l, lOk := localRules[id]
+		r, rOk := remoteRules[id]
+		if lOk && rOk {
+			if l.UpdatedAt > r.UpdatedAt {
+				mergedRules = append(mergedRules, l)
+			} else {
+				mergedRules = append(mergedRules, r)
+			}
+		} else if lOk {
+			mergedRules = append(mergedRules, l)
+		} else if rOk {
+			mergedRules = append(mergedRules, r)
+		}
+	}
+	if remote != nil {
+		for _, r := range remote.Rules {
+			pick(r.ID)
+		}
+	}
+	if local != nil {
+		for _, r := range local.Rules {
+			pick(r.ID)
+		}
+	}
+	out.Rules = mergedRules
+	return &out
 }

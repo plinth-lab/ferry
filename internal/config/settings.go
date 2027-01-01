@@ -124,6 +124,31 @@ type HostsProfile struct {
 	UpdatedAt int64             `json:"updated_at,omitempty"`
 }
 
+// TunnelRule defines one local service exposed through a ferry-relay server.
+type TunnelRule struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	Enabled    bool   `json:"enabled"`
+	Protocol   string `json:"protocol"`              // "http" or "tcp"
+	LocalAddr  string `json:"local_addr"`            // e.g. "127.0.0.1:3000"
+	Subdomain  string `json:"subdomain,omitempty"`   // HTTP host prefix (e.g. "api")
+	RemotePort int    `json:"remote_port,omitempty"` // TCP relay port (0 = auto assign)
+	HostHeader string `json:"host_header,omitempty"` // optional HTTP Host header rewrite
+	UpdatedAt  int64  `json:"updated_at,omitempty"`
+}
+
+// TunnelConfig holds reverse-tunnel client configuration (persisted & cloud-syncable).
+type TunnelConfig struct {
+	Enabled            bool         `json:"enabled"`
+	ServerAddr         string       `json:"server_addr"`
+	Token              string       `json:"token,omitempty"`
+	UseTLS             bool         `json:"use_tls"`
+	InsecureSkipVerify bool         `json:"insecure_skip_verify,omitempty"`
+	ServerName         string       `json:"server_name,omitempty"`
+	BaseDomain         string       `json:"base_domain,omitempty"`
+	Rules              []TunnelRule `json:"rules,omitempty"`
+}
+
 // Settings holds persistent Ferry configuration.
 type Settings struct {
 	MixedPort         int           `json:"mixed_port"`
@@ -178,6 +203,7 @@ type Settings struct {
 	EnabledProfileIDs []string          `json:"enabled_profile_ids,omitempty"`
 	Profiles          []ProfileMeta `json:"profiles"`
 	Sync              SyncConfig    `json:"sync"`
+	Tunnel            TunnelConfig  `json:"tunnel"`
 }
 
 // Store manages atomic persistence of Settings and directory layout.
@@ -453,6 +479,38 @@ func (s *Store) normalizeLocked() {
 	if s.settings.Profiles == nil {
 		s.settings.Profiles = []ProfileMeta{}
 	}
+	s.settings.Tunnel.ServerAddr = strings.TrimSpace(s.settings.Tunnel.ServerAddr)
+	s.settings.Tunnel.ServerName = strings.TrimSpace(s.settings.Tunnel.ServerName)
+	s.settings.Tunnel.BaseDomain = strings.Trim(strings.ToLower(strings.TrimSpace(s.settings.Tunnel.BaseDomain)), ".")
+	if s.settings.Tunnel.Rules == nil {
+		s.settings.Tunnel.Rules = []TunnelRule{}
+	} else {
+		seenTID := make(map[string]bool, len(s.settings.Tunnel.Rules))
+		cleaned := make([]TunnelRule, 0, len(s.settings.Tunnel.Rules))
+		for _, r := range s.settings.Tunnel.Rules {
+			r.ID = strings.TrimSpace(r.ID)
+			r.Name = strings.TrimSpace(r.Name)
+			r.Protocol = strings.ToLower(strings.TrimSpace(r.Protocol))
+			r.LocalAddr = strings.TrimSpace(r.LocalAddr)
+			r.Subdomain = strings.ToLower(strings.TrimSpace(r.Subdomain))
+			r.HostHeader = strings.TrimSpace(r.HostHeader)
+			if r.ID == "" || seenTID[r.ID] {
+				continue
+			}
+			if r.Protocol != "http" && r.Protocol != "tcp" {
+				r.Protocol = "http"
+			}
+			if r.Name == "" {
+				r.Name = r.ID
+			}
+			if r.RemotePort < 0 || r.RemotePort > 65535 {
+				r.RemotePort = 0
+			}
+			seenTID[r.ID] = true
+			cleaned = append(cleaned, r)
+		}
+		s.settings.Tunnel.Rules = cleaned
+	}
 	if s.settings.Sync.Mode != "unified" && s.settings.Sync.Mode != "isolated" {
 		s.settings.Sync.Mode = "isolated"
 	}
@@ -583,6 +641,9 @@ func cloneSettings(in Settings) Settings {
 	}
 	if in.SentinelPorts != nil {
 		out.SentinelPorts = append([]int(nil), in.SentinelPorts...)
+	}
+	if in.Tunnel.Rules != nil {
+		out.Tunnel.Rules = append([]TunnelRule(nil), in.Tunnel.Rules...)
 	}
 	if in.EnabledProfileIDs != nil {
 		out.EnabledProfileIDs = append([]string(nil), in.EnabledProfileIDs...)

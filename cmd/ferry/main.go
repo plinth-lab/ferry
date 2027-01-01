@@ -27,6 +27,7 @@ import (
 	"ferry/internal/profile"
 	"ferry/internal/server"
 	"ferry/internal/sysproxy"
+	"ferry/internal/tunnel"
 )
 
 var version = "0.1.0"
@@ -158,6 +159,7 @@ func runServe(args []string) {
 	must(err)
 	connectMgr, err := connect.NewManager(store, mitmMgr)
 	must(err)
+	tunnelMgr := tunnel.NewManager(store)
 
 	if err := engine.Start(); err != nil {
 		fatalf("启动内嵌 Mihomo 内核失败: %v", err)
@@ -167,6 +169,9 @@ func runServe(args []string) {
 	}
 	if err := connectMgr.Sync(); err != nil {
 		fmt.Fprintf(os.Stderr, "[warn] 启动设备互联服务失败: %v\n", err)
+	}
+	if err := tunnelMgr.Sync(); err != nil {
+		fmt.Fprintf(os.Stderr, "[warn] 启动内网穿透隧道托管失败: %v\n", err)
 	}
 
 	_ = os.WriteFile(store.PIDPath(), []byte(strconv.Itoa(os.Getpid())+"\n"), 0o644)
@@ -187,7 +192,7 @@ func runServe(args []string) {
 	}
 
 	restartCh := make(chan struct{}, 1)
-	srv := server.New(store, engine, profiles, mitmMgr, connectMgr, resolveExecPath(), version, func(enabled bool) {
+	srv := server.New(store, engine, profiles, mitmMgr, connectMgr, tunnelMgr, resolveExecPath(), version, func(enabled bool) {
 		managedSysProxy.Store(enabled)
 	}, func() {
 		select {
@@ -251,6 +256,7 @@ func runServe(args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	_ = srv.Shutdown(ctx)
+	tunnelMgr.Stop()
 	connectMgr.Stop()
 	mitmMgr.Stop()
 	engine.Stop()
