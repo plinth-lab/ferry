@@ -342,10 +342,23 @@ func mergePinboards3Way(
 		bi, bOk := baseItems[id]
 		var chosen SyncPinnedItem
 		if lOk && rOk {
-			if bOk && ri.Title == bi.Title && ri.Text == bi.Text && (li.Title != bi.Title || li.Text != bi.Text) {
-				chosen = li
-			} else {
-				chosen = ri
+			chosen = ri
+			if bOk {
+				if li.Title != bi.Title && ri.Title == bi.Title {
+					chosen.Title = li.Title
+				}
+				if li.Text != bi.Text && ri.Text == bi.Text {
+					chosen.Text = li.Text
+					chosen.CharCount = li.CharCount
+					chosen.Kind = li.Kind
+					chosen.ContentHash = li.ContentHash
+				}
+				if li.Keyword != bi.Keyword && ri.Keyword == bi.Keyword {
+					chosen.Keyword = li.Keyword
+				}
+				if li.PinboardID != bi.PinboardID && ri.PinboardID == bi.PinboardID {
+					chosen.PinboardID = li.PinboardID
+				}
 			}
 		} else if lOk {
 			chosen = li

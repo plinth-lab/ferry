@@ -58,6 +58,11 @@ func New(store *config.Store, engine *core.Engine, profiles *profile.Manager, mi
 		onSysProxyChanged:  onSysProxyChanged,
 		onRestartRequested: onRestartRequested,
 	}
+	if s.syncMgr != nil && s.connect != nil {
+		s.syncMgr.SetOnApplied(func() {
+			s.connect.ReloadQuickState()
+		})
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", s.handleStatic)
 	mux.HandleFunc("/ca", s.handleCAPortal)

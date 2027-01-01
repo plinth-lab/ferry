@@ -390,3 +390,183 @@ func TestPinboardsThreeWayCloudSync(t *testing.T) {
 		t.Fatalf("expected pb-ai tombstoned leaving 1 board + 2 items, got %d/%d", len(afterDel.Pinboards), len(afterDel.PinnedItems))
 	}
 }
+
+
+func TestPinboardsKeywordWebDAVAndS3Sync(t *testing.T) {
+	ctx := context.Background()
+	dav := newMockWebDAV(t)
+	defer dav.Close()
+
+	dirMac := t.TempDir()
+	dirAndroid := t.TempDir()
+	storeMac, err := config.OpenStore(dirMac)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeAndroid, err := config.OpenStore(dirAndroid)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgrMac := NewManager(storeMac, nil, "darwin")
+	mgrAndroid := NewManager(storeAndroid, nil, "android")
+	var macApplied, androidApplied int
+	mgrMac.SetOnApplied(func() { macApplied++ })
+	mgrAndroid.SetOnApplied(func() { androidApplied++ })
+
+	saveCfg := func(m *Manager, name string) {
+		t.Helper()
+		_, err := m.UpdateConfig(config.SyncConfig{
+			Enabled:    true,
+			Mode:       "unified",
+			Provider:   "webdav",
+			DeviceName: name,
+			Endpoint:   dav.URL,
+			Prefix:     "ferry-sync",
+			Username:   "tester",
+			Password:   "secret",
+			Passphrase: "SyncPass#2027",
+		})
+		if err != nil {
+			t.Fatalf("SaveConfig(%s): %v", name, err)
+		}
+	}
+	saveCfg(mgrMac, "MacBook")
+	saveCfg(mgrAndroid, "vivo-V2057A")
+
+	// 1. Mac creates Pinboard + snippet with keyword ";mail" and syncs up to WebDAV
+	if err := applyPinboardsToStore(storeMac,
+		[]SyncPinboard{{ID: "pb-work", Name: "工作", Color: "blue", Order: 0, CreatedAt: 1000}},
+		[]SyncPinnedItem{{
+			ID:          "qpin-mail",
+			Kind:        "text",
+			Title:       "公司邮箱",
+			Text:        "dev@plinth-lab.com {{date}}",
+			Keyword:     ";mail",
+			CharCount:   27,
+			PinboardID:  "pb-work",
+			ContentHash: "txt:mail1",
+			CreatedAt:   1001,
+		}},
+		true,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrMac.SyncNow(ctx); err != nil {
+		t.Fatalf("Mac initial SyncNow: %v", err)
+	}
+
+	// 2. Android pulls from WebDAV -> must receive exact keyword ";mail" and trigger SetOnApplied
+	if _, err := mgrAndroid.SyncNow(ctx); err != nil {
+		t.Fatalf("Android initial SyncNow: %v", err)
+	}
+	if androidApplied == 0 {
+		t.Fatalf("expected Android SetOnApplied callback to fire")
+	}
+	_, andItems := loadPinboardsFromStore(storeAndroid)
+	if len(andItems) != 1 || andItems[0].Keyword != ";mail" || andItems[0].Title != "公司邮箱" {
+		t.Fatalf("Android synced item mismatch: %+v", andItems)
+	}
+
+	// 3. Concurrent field edits:
+	//    - Mac edits ONLY Title ("公司邮箱" -> "主工作邮箱")
+	//    - Android edits ONLY Keyword (";mail" -> ";work")
+	if err := applyPinboardsToStore(storeMac,
+		[]SyncPinboard{{ID: "pb-work", Name: "工作", Color: "blue", Order: 0, CreatedAt: 1000}},
+		[]SyncPinnedItem{{
+			ID:          "qpin-mail",
+			Kind:        "text",
+			Title:       "主工作邮箱",
+			Text:        "dev@plinth-lab.com {{date}}",
+			Keyword:     ";mail",
+			CharCount:   27,
+			PinboardID:  "pb-work",
+			ContentHash: "txt:mail1",
+			CreatedAt:   1001,
+		}},
+		true,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrMac.SyncNow(ctx); err != nil {
+		t.Fatalf("Mac title edit SyncNow: %v", err)
+	}
+
+	if err := applyPinboardsToStore(storeAndroid,
+		[]SyncPinboard{{ID: "pb-work", Name: "工作", Color: "blue", Order: 0, CreatedAt: 1000}},
+		[]SyncPinnedItem{{
+			ID:          "qpin-mail",
+			Kind:        "text",
+			Title:       "公司邮箱",
+			Text:        "dev@plinth-lab.com {{date}}",
+			Keyword:     ";work",
+			CharCount:   27,
+			PinboardID:  "pb-work",
+			ContentHash: "txt:mail1",
+			CreatedAt:   1001,
+		}},
+		true,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := mgrAndroid.SyncNow(ctx); err != nil {
+		t.Fatalf("Android keyword edit SyncNow: %v", err)
+	}
+
+	// 4. Mac pulls merged result -> BOTH Title ("主工作邮箱") and Keyword (";work") MUST be preserved!
+	if _, err := mgrMac.SyncNow(ctx); err != nil {
+		t.Fatalf("Mac pull merged SyncNow: %v", err)
+	}
+	if macApplied == 0 {
+		t.Fatalf("expected Mac SetOnApplied callback to fire")
+	}
+	_, macItems := loadPinboardsFromStore(storeMac)
+	if len(macItems) != 1 {
+		t.Fatalf("expected 1 merged item on Mac, got %d", len(macItems))
+	}
+	if macItems[0].Title != "主工作邮箱" || macItems[0].Keyword != ";work" {
+		t.Fatalf("field-level 3-way merge lost edit: got Title=%q Keyword=%q, want Title=%q Keyword=%q",
+			macItems[0].Title, macItems[0].Keyword, "主工作邮箱", ";work")
+	}
+
+	// 5. Verify S3 provider also preserves Keyword end-to-end
+	s3srv := newMockS3(t)
+	defer s3srv.Close()
+	dirS3 := t.TempDir()
+	storeS3, err := config.OpenStore(dirS3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgrMacS3 := NewManager(storeMac, nil, "darwin")
+	mgrS3Peer := NewManager(storeS3, nil, "android")
+	for _, pair := range []struct {
+		m    *Manager
+		name string
+	}{{mgrMacS3, "MacS3"}, {mgrS3Peer, "AndroidS3"}} {
+		if _, err := pair.m.UpdateConfig(config.SyncConfig{
+			Enabled:    true,
+			Mode:       "unified",
+			Provider:   "s3",
+			DeviceName: pair.name,
+			Endpoint:   s3srv.URL,
+			Bucket:     "mybucket",
+			Region:     "auto",
+			Prefix:     "ferry-sync",
+			AccessKey:  "AKID",
+			SecretKey:  "SECRETKEY",
+			Passphrase: "S3Pass#2027",
+		}); err != nil {
+			t.Fatalf("SaveConfig S3(%s): %v", pair.name, err)
+		}
+	}
+	if _, err := mgrMacS3.SyncNow(ctx); err != nil {
+		t.Fatalf("S3 Mac SyncNow: %v", err)
+	}
+	if _, err := mgrS3Peer.SyncNow(ctx); err != nil {
+		t.Fatalf("S3 Peer SyncNow: %v", err)
+	}
+	_, s3Items := loadPinboardsFromStore(storeS3)
+	if len(s3Items) != 1 || s3Items[0].Keyword != ";work" || s3Items[0].Title != "主工作邮箱" {
+		t.Fatalf("S3 synced item mismatch: %+v", s3Items)
+	}
+}
