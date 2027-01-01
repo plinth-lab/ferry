@@ -14,3 +14,7 @@ web/dist/
 .tmp_shots/
 *.log
 .DS_Store
+
+apps/ios/Frameworks/*.xcframework/
+apps/ios/build/
+apps/ios/DerivedData/

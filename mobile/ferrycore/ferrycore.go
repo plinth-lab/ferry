@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"runtime/debug"
 	"sort"
 	"strings"
@@ -82,8 +83,13 @@ func Init(dataDir string, sp SocketProtector) error {
 		return errors.New("dataDir is required")
 	}
 
-	debug.SetMemoryLimit(96 << 20)
-	debug.SetGCPercent(40)
+	if runtime.GOOS == "ios" {
+		debug.SetMemoryLimit(42 << 20)
+		debug.SetGCPercent(25)
+	} else {
+		debug.SetMemoryLimit(96 << 20)
+		debug.SetGCPercent(40)
+	}
 
 	protector = sp
 	if sp != nil {
@@ -127,7 +133,11 @@ func Init(dataDir string, sp SocketProtector) error {
 	if mm, err := mitm.NewManager(st); err == nil {
 		mitmMgr = mm
 	}
-	syncMgr = cloudsync.NewManager(st, engine, "android")
+	platformTag := runtime.GOOS
+	if platformTag != "android" && platformTag != "ios" {
+		platformTag = "mobile"
+	}
+	syncMgr = cloudsync.NewManager(st, engine, platformTag)
 	initConnectManager(st, mitmMgr)
 	if syncMgr != nil {
 		syncMgr.SetOnApplied(func() {

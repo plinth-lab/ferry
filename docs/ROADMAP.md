@@ -53,4 +53,4 @@
   - **换 Wi-Fi 自动重连 + 双栈 IP + CA 检测**：`NetworkCallback` + `PeerID/Token` 自动自愈 IP 漂移；实用工具进入自动并发检测 IPv4 + IPv6；`AndroidCAStore` 比对 SHA-256 指纹实时显示本机 CA 已安装/未安装
   - **微信风「消息 | 设备」双栏 + 全屏聊天页 + 类 QQ 快捷对话浮窗**：顶部精简为「消息 | 设备」双栏，点进分组隐藏底栏进入全屏聊天页（紧凑输入栏、群设置支持退出/删除本地分组、发一条单源去重、自动滚底）；通知栏一键拉起 `QuickChatActivity` 透明遮罩快捷对话浮窗；适配系统自带上滑缩小窗（Freeform，`resizeableActivity="true"`）。*(贴边透明竖条浮窗确认暂不做，通知栏进入即可)*
 - [x] **Android Shizuku 免 Root 后台剪切板实时双向同步**
-- [ ] **iOS 端（SwiftUI + `gomobile` `.xcframework`）**
+- [x] **iOS 端（SwiftUI + `gomobile` `.xcframework`）**

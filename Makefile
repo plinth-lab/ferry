@@ -7,7 +7,7 @@ LDFLAGS := -s -w -X main.version=$(VERSION)
 DIST := dist
 FERRY_CODESIGN_ID ?= -
 
-.PHONY: frontend build build-relay build-desktop install-local test clean
+.PHONY: frontend build build-relay build-desktop build-ios-xcframework build-ios-sim install-local test clean
 
 frontend:
 	cd apps/desktop/frontend && npm run build
@@ -54,6 +54,13 @@ install-local: build build-desktop
 	  "$$HOME/.local/ferry/bin/$(APP)" autostart on --data-dir "$$HOME/.config/ferry" >/dev/null 2>&1 || true; \
 	  if [ "$$WAS_RUNNING" = "1" ]; then open -g -a "$$APP_DST" --args --hidden; fi
 	@echo "[OK] Installed ferry daemon & Ferry.app"
+
+build-ios-xcframework:
+	./scripts/build_ios_xcframework.sh
+
+build-ios-sim:
+	IOS_TARGET=iossimulator/arm64 ./scripts/build_ios_xcframework.sh
+	xcodebuild -project apps/ios/Ferry.xcodeproj -target Ferry -configuration Debug -sdk iphonesimulator ARCHS=arm64 ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO build
 
 test:
 	CGO_ENABLED=0 $(GO) test -tags "$(TAGS)" ./...

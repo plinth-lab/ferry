@@ -1,0 +1,478 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 56;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		F3000000000000000000006E /* AppGroupStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3000000000000000000000A /* AppGroupStorage.swift */; };
+		F3000000000000000000006F /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3000000000000000000000B /* Models.swift */; };
+		F30000000000000000000070 /* FerryCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3000000000000000000000C /* FerryCoreBridge.swift */; };
+		F30000000000000000000078 /* FerryApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000014 /* FerryApp.swift */; };
+		F30000000000000000000079 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000015 /* ContentView.swift */; };
+		F3000000000000000000007A /* FerryStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000016 /* FerryStore.swift */; };
+		F3000000000000000000007B /* ProxyView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000017 /* ProxyView.swift */; };
+		F3000000000000000000007C /* ConnectView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000018 /* ConnectView.swift */; };
+		F3000000000000000000007D /* PinboardsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F30000000000000000000019 /* PinboardsView.swift */; };
+		F3000000000000000000007E /* SettingsToolsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3000000000000000000001A /* SettingsToolsView.swift */; };
+		F3000000000000000000007F /* Ferrycore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F30000000000000000000003 /* Ferrycore.xcframework */; };
+		F30000000000000000000080 /* FerryTunnel.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = F30000000000000000000002 /* FerryTunnel.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		F30000000000000000000082 /* AppGroupStorage.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3000000000000000000000A /* AppGroupStorage.swift */; };
+		F30000000000000000000083 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3000000000000000000000B /* Models.swift */; };
+		F30000000000000000000084 /* FerryCoreBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3000000000000000000000C /* FerryCoreBridge.swift */; };
+		F30000000000000000000085 /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = F3000000000000000000001E /* PacketTunnelProvider.swift */; };
+		F30000000000000000000086 /* Ferrycore.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = F30000000000000000000003 /* Ferrycore.xcframework */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		F3000000000000000000015E /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = F300000000000000000001F4 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = F3000000000000000000012D;
+			remoteInfo = FerryTunnel;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		F30000000000000000000139 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				F30000000000000000000080 /* FerryTunnel.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+		F30000000000000000000001 /* Ferry.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Ferry.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		F30000000000000000000002 /* FerryTunnel.appex */ = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = FerryTunnel.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+		F30000000000000000000003 /* Ferrycore.xcframework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.xcframework; name = Ferrycore.xcframework; path = Frameworks/Ferrycore.xcframework; sourceTree = "<group>"; };
+		F3000000000000000000000A /* AppGroupStorage.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppGroupStorage.swift; sourceTree = "<group>"; };
+		F3000000000000000000000B /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		F3000000000000000000000C /* FerryCoreBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FerryCoreBridge.swift; sourceTree = "<group>"; };
+		F30000000000000000000014 /* FerryApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FerryApp.swift; sourceTree = "<group>"; };
+		F30000000000000000000015 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
+		F30000000000000000000016 /* FerryStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FerryStore.swift; sourceTree = "<group>"; };
+		F30000000000000000000017 /* ProxyView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProxyView.swift; sourceTree = "<group>"; };
+		F30000000000000000000018 /* ConnectView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectView.swift; sourceTree = "<group>"; };
+		F30000000000000000000019 /* PinboardsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PinboardsView.swift; sourceTree = "<group>"; };
+		F3000000000000000000001A /* SettingsToolsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsToolsView.swift; sourceTree = "<group>"; };
+		F3000000000000000000001B /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F3000000000000000000001C /* Ferry.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Ferry.entitlements; sourceTree = "<group>"; };
+		F3000000000000000000001E /* PacketTunnelProvider.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PacketTunnelProvider.swift; sourceTree = "<group>"; };
+		F3000000000000000000001F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		F30000000000000000000020 /* FerryTunnel.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = FerryTunnel.entitlements; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		F30000000000000000000137 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F3000000000000000000007F /* Ferrycore.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F30000000000000000000141 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F30000000000000000000086 /* Ferrycore.xcframework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		F300000000000000000000C8 = {
+			isa = PBXGroup;
+			children = (
+				F300000000000000000000CB /* Shared */,
+				F300000000000000000000CC /* FerryApp */,
+				F300000000000000000000CF /* TunnelExtension */,
+				F300000000000000000000CA /* Frameworks */,
+				F300000000000000000000C9 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		F300000000000000000000C9 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				F30000000000000000000001 /* Ferry.app */,
+				F30000000000000000000002 /* FerryTunnel.appex */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		F300000000000000000000CA /* Frameworks */ = {
+			isa = PBXGroup;
+			children = (
+				F30000000000000000000003 /* Ferrycore.xcframework */,
+			);
+			name = Frameworks;
+			sourceTree = "<group>";
+		};
+		F300000000000000000000CB /* Shared */ = {
+			isa = PBXGroup;
+			children = (
+				F3000000000000000000000A /* AppGroupStorage.swift */,
+				F3000000000000000000000B /* Models.swift */,
+				F3000000000000000000000C /* FerryCoreBridge.swift */,
+			);
+			path = Shared;
+			sourceTree = "<group>";
+		};
+		F300000000000000000000CC /* FerryApp */ = {
+			isa = PBXGroup;
+			children = (
+				F30000000000000000000014 /* FerryApp.swift */,
+				F30000000000000000000015 /* ContentView.swift */,
+				F300000000000000000000CD /* ViewModels */,
+				F300000000000000000000CE /* Views */,
+				F3000000000000000000001B /* Info.plist */,
+				F3000000000000000000001C /* Ferry.entitlements */,
+			);
+			path = FerryApp;
+			sourceTree = "<group>";
+		};
+		F300000000000000000000CD /* ViewModels */ = {
+			isa = PBXGroup;
+			children = (
+				F30000000000000000000016 /* FerryStore.swift */,
+			);
+			path = ViewModels;
+			sourceTree = "<group>";
+		};
+		F300000000000000000000CE /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				F30000000000000000000017 /* ProxyView.swift */,
+				F30000000000000000000018 /* ConnectView.swift */,
+				F30000000000000000000019 /* PinboardsView.swift */,
+				F3000000000000000000001A /* SettingsToolsView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		F300000000000000000000CF /* TunnelExtension */ = {
+			isa = PBXGroup;
+			children = (
+				F3000000000000000000001E /* PacketTunnelProvider.swift */,
+				F3000000000000000000001F /* Info.plist */,
+				F30000000000000000000020 /* FerryTunnel.entitlements */,
+			);
+			path = TunnelExtension;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		F3000000000000000000012C /* Ferry */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F3000000000000000000019B /* Build configuration list for PBXNativeTarget "Ferry" */;
+			buildPhases = (
+				F30000000000000000000136 /* Sources */,
+				F30000000000000000000137 /* Frameworks */,
+				F30000000000000000000138 /* Resources */,
+				F30000000000000000000139 /* Embed Foundation Extensions */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+				F3000000000000000000015F /* PBXTargetDependency */,
+			);
+			name = Ferry;
+			productName = Ferry;
+			productReference = F30000000000000000000001 /* Ferry.app */;
+			productType = "com.apple.product-type.application";
+		};
+		F3000000000000000000012D /* FerryTunnel */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = F3000000000000000000019C /* Build configuration list for PBXNativeTarget "FerryTunnel" */;
+			buildPhases = (
+				F30000000000000000000140 /* Sources */,
+				F30000000000000000000141 /* Frameworks */,
+				F30000000000000000000142 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = FerryTunnel;
+			productName = FerryTunnel;
+			productReference = F30000000000000000000002 /* FerryTunnel.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		F300000000000000000001F4 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = 1;
+				LastSwiftUpdateCheck = 1620;
+				LastUpgradeCheck = 1620;
+				TargetAttributes = {
+					F3000000000000000000012C = {
+						CreatedOnToolsVersion = 16.2;
+					};
+					F3000000000000000000012D = {
+						CreatedOnToolsVersion = 16.2;
+					};
+				};
+			};
+			buildConfigurationList = F3000000000000000000019A /* Build configuration list for PBXProject "Ferry" */;
+			compatibilityVersion = "Xcode 14.0";
+			developmentRegion = zh_CN;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				en,
+				zh_CN,
+				Base,
+			);
+			mainGroup = F300000000000000000000C8;
+			productRefGroup = F300000000000000000000C9 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				F3000000000000000000012C /* Ferry */,
+				F3000000000000000000012D /* FerryTunnel */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		F30000000000000000000138 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F30000000000000000000142 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		F30000000000000000000136 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F3000000000000000000006E /* AppGroupStorage.swift in Sources */,
+				F3000000000000000000006F /* Models.swift in Sources */,
+				F30000000000000000000070 /* FerryCoreBridge.swift in Sources */,
+				F30000000000000000000078 /* FerryApp.swift in Sources */,
+				F30000000000000000000079 /* ContentView.swift in Sources */,
+				F3000000000000000000007A /* FerryStore.swift in Sources */,
+				F3000000000000000000007B /* ProxyView.swift in Sources */,
+				F3000000000000000000007C /* ConnectView.swift in Sources */,
+				F3000000000000000000007D /* PinboardsView.swift in Sources */,
+				F3000000000000000000007E /* SettingsToolsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		F30000000000000000000140 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				F30000000000000000000082 /* AppGroupStorage.swift in Sources */,
+				F30000000000000000000083 /* Models.swift in Sources */,
+				F30000000000000000000084 /* FerryCoreBridge.swift in Sources */,
+				F30000000000000000000085 /* PacketTunnelProvider.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		F3000000000000000000015F /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = F3000000000000000000012D /* FerryTunnel */;
+			targetProxy = F3000000000000000000015E /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+		F30000000000000000000190 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.2.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				ONLY_ACTIVE_ARCH = YES;
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		F30000000000000000000191 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 0.2.0;
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F30000000000000000000192 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = FerryApp/Ferry.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_BITCODE = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = FerryApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.plinthlab.ferry;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Debug;
+		};
+		F30000000000000000000193 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = FerryApp/Ferry.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_BITCODE = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = FerryApp/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.plinthlab.ferry;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+			};
+			name = Release;
+		};
+		F30000000000000000000194 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = TunnelExtension/FerryTunnel.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_BITCODE = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = TunnelExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.plinthlab.ferry.tunnel;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+			};
+			name = Debug;
+		};
+		F30000000000000000000195 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				APPLICATION_EXTENSION_API_ONLY = YES;
+				CODE_SIGN_ENTITLEMENTS = TunnelExtension/FerryTunnel.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 1;
+				ENABLE_BITCODE = NO;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = TunnelExtension/Info.plist;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-lresolv",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.plinthlab.ferry.tunnel;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SKIP_INSTALL = YES;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		F3000000000000000000019A /* Build configuration list for PBXProject "Ferry" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F30000000000000000000190 /* Debug */,
+				F30000000000000000000191 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F3000000000000000000019B /* Build configuration list for PBXNativeTarget "Ferry" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F30000000000000000000192 /* Debug */,
+				F30000000000000000000193 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		F3000000000000000000019C /* Build configuration list for PBXNativeTarget "FerryTunnel" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F30000000000000000000194 /* Debug */,
+				F30000000000000000000195 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = F300000000000000000001F4 /* Project object */;
+}
