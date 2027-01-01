@@ -24,7 +24,6 @@ type diskQuickItem struct {
 	Kind           string `json:"kind"`
 	Title          string `json:"title,omitempty"`
 	Text           string `json:"text,omitempty"`
-	OCRText        string `json:"ocr_text,omitempty"`
 	CharCount      int    `json:"char_count,omitempty"`
 	ImageID        string `json:"image_id,omitempty"`
 	Width          int    `json:"width,omitempty"`
@@ -72,7 +71,6 @@ func loadPinboardsFromStore(st *config.Store) ([]SyncPinboard, []SyncPinnedItem)
 			Kind:        it.Kind,
 			Title:       it.Title,
 			Text:        it.Text,
-			OCRText:     it.OCRText,
 			CharCount:   it.CharCount,
 			ImageID:     it.ImageID,
 			Width:       it.Width,
@@ -129,7 +127,6 @@ func applyPinboardsToStore(st *config.Store, incomingBoards []SyncPinboard, inco
 			Kind:        si.Kind,
 			Title:       si.Title,
 			Text:        si.Text,
-			OCRText:     si.OCRText,
 			CharCount:   si.CharCount,
 			ImageID:     imgID,
 			Width:       si.Width,

@@ -50,7 +50,6 @@ type ChatMessage struct {
 	ImageID    string            `json:"image_id,omitempty"`
 	Width      int               `json:"width,omitempty"`
 	Height     int               `json:"height,omitempty"`
-	OCRText    string            `json:"ocr_text,omitempty"`
 	FileBatch  *MessageFileBatch `json:"file_batch,omitempty"`
 }
 

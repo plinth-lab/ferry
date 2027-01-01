@@ -97,7 +97,6 @@ interface ChatMessage {
   image_id?: string
   width?: number
   height?: number
-  ocr_text?: string
   file_batch?: MessageFileBatch
 }
 
@@ -1294,17 +1293,11 @@ onUnmounted(() => {
                   <img :src="quickImageThumbURL(m.image_id)" alt="图片消息" class="chat-image-thumb" loading="lazy" decoding="async" />
                 </div>
                 <div class="chat-image-bar">
-                  <span v-if="m.ocr_text" class="chat-ocr-snippet" :title="m.ocr_text">OCR: {{ m.ocr_text.replace(/\s+/g, ' ').slice(0, 60) }}</span>
-                  <span v-else class="muted">点击图片可放大预览</span>
-                  <div class="row-gap">
-                    <NButton v-if="m.ocr_text" size="tiny" quaternary @click="copyBubbleText(m.ocr_text || '')">
-                      复制文字
-                    </NButton>
-                    <NButton size="tiny" secondary type="primary" @click="copyChatImage(m)">
-                      <template #icon><Copy :size="11" /></template>
-                      复制图片
-                    </NButton>
-                  </div>
+                  <span class="muted">点击图片可放大预览</span>
+                  <NButton size="tiny" secondary type="primary" @click="copyChatImage(m)">
+                    <template #icon><Copy :size="11" /></template>
+                    复制图片
+                  </NButton>
                 </div>
               </div>
 
@@ -1741,10 +1734,6 @@ onUnmounted(() => {
 }
 .chat-image-thumb { max-width: 100%; max-height: 210px; object-fit: contain; border-radius: 5px; display: block; }
 .chat-image-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
-.chat-ocr-snippet {
-  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  color: var(--native-text-2); font-size: 11px;
-}
 .chat-file-card { display: flex; flex-direction: column; gap: 6px; }
 .chat-file-row {
   display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px;

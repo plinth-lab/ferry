@@ -4,14 +4,12 @@
 #import <WebKit/WebKit.h>
 #import <Carbon/Carbon.h>
 #import <ApplicationServices/ApplicationServices.h>
-#import <Vision/Vision.h>
 #import <dispatch/dispatch.h>
 #import <string.h>
 #import <stdint.h>
 #import "quickpanel_darwin.h"
 
 extern void ferryQuickOnClipCaptured(const char *jsonStr);
-extern void ferryQuickOnImageCaptured(const char *jsonStr, const void *imgPtr, size_t imgLen);
 extern void ferryQuickIgnoreTextHash(const char *textStr);
 extern void ferryQuickBumpItem(const char *itemIDStr);
 
@@ -467,44 +465,6 @@ static NSString *ferryEncodeAppIconPNG(NSRunningApplication *app) {
     return [png base64EncodedStringWithOptions:0];
 }
 
-// Exported to Go for Stage 2 non-blocking background Vision OCR after image is already in QuickPanel
-char *ferryQuickRecognizeOCRBytes(const void *data, size_t len) {
-    if (data == NULL || len == 0) return NULL;
-    @autoreleasepool {
-        NSData *imgData = [NSData dataWithBytesNoCopy:(void *)data length:len freeWhenDone:NO];
-        if (imgData == nil) return NULL;
-        VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithData:imgData options:@{}];
-        if (handler == nil) return NULL;
-
-        __block NSMutableArray<NSString *> *lines = [NSMutableArray array];
-        VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *request, NSError *error) {
-            if (error != nil || request.results == nil) return;
-            for (VNRecognizedTextObservation *obs in request.results) {
-                VNRecognizedText *top = [[obs topCandidates:1] firstObject];
-                if (top != nil && top.string.length > 0) {
-                    [lines addObject:top.string];
-                }
-            }
-        }];
-        req.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        req.usesLanguageCorrection = YES;
-        req.recognitionLanguages = @[@"zh-Hans", @"zh-Hant", @"en-US"];
-
-        NSError *err = nil;
-        [handler performRequests:@[req] error:&err];
-        [req release];
-        [handler release];
-
-        if (lines.count == 0) return NULL;
-        NSString *joined = [lines componentsJoinedByString:@"\n"];
-        if (joined.length > 6000) {
-            joined = [joined substringToIndex:6000];
-        }
-        const char *utf8 = [joined UTF8String];
-        if (utf8 == NULL) return NULL;
-        return strdup(utf8);
-    }
-}
 
 @implementation FerryQuickController
 - (void)userContentController:(WKUserContentController *)userContentController didReceiveScriptMessage:(WKScriptMessage *)message {
@@ -612,9 +572,7 @@ char *ferryQuickRecognizeOCRBytes(const void *data, size_t len) {
         }
     }
 
-    // 2. Check Image (PNG / TIFF):
-    //    Stage 1 ingests IMMEDIATELY (0.001ms PNG IHDR fast path, zero OCR wait!);
-    //    Stage 2 runs Vision OCR async in Go background goroutine.
+    // 2. Check Image (PNG / TIFF) with 0.001ms PNG IHDR fast path:
     NSString *plainText = [pb stringForType:NSPasteboardTypeString];
     NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
     NSData *tiffData = (pngData == nil) ? [pb dataForType:NSPasteboardTypeTIFF] : nil;
@@ -651,7 +609,7 @@ char *ferryQuickRecognizeOCRBytes(const void *data, size_t len) {
                     NSData *jd = [NSJSONSerialization dataWithJSONObject:asyncPayload options:0 error:nil];
                     if (jd != nil) {
                         NSString *js = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding];
-                        ferryQuickOnImageCaptured([js UTF8String], finalPng.bytes, finalPng.length);
+                        ferryQuickOnClipCaptured([js UTF8String]);
                         [js release];
                     }
                 }

@@ -2,7 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   Search, X, Plus, Link2, File as FileIcon, SlidersHorizontal,
-  Trash2, Pin, Copy, CornerDownLeft, Check, Pencil, ShieldAlert, Clock, Filter, ScanText,
+  Trash2, Pin, Copy, CornerDownLeft, Check, Pencil, ShieldAlert, Clock, Filter,
 } from 'lucide-vue-next'
 import { api, apiURL, fmtBytes, initApiOrigin } from '../api/ferry'
 
@@ -20,7 +20,6 @@ interface QuickClipItem {
   kind: 'text' | 'link' | 'image' | 'file'
   title?: string
   text?: string
-  ocr_text?: string
   char_count?: number
   image_id?: string
   width?: number
@@ -237,7 +236,6 @@ function matchesItemTokens(it: QuickClipItem, tokens: string[]): boolean {
     const hay = [
       it.title,
       it.text,
-      it.ocr_text,
       it.file_name,
       it.file_path,
       it.source_app,
@@ -316,31 +314,6 @@ function highlightParts(raw?: string): HighlightPart[] {
     text: p,
     hit: tokSet.has(p.toLowerCase()),
   }))
-}
-
-function ocrSnippetFor(item: QuickClipItem): string {
-  const raw = (item.ocr_text || '').replace(/\s+/g, ' ').trim()
-  if (!raw) return ''
-  const tokens = searchTokens.value
-  if (tokens.length === 0) return raw.slice(0, 64)
-  const lower = raw.toLowerCase()
-  let firstPos = -1
-  for (const t of tokens) {
-    const idx = lower.indexOf(t)
-    if (idx >= 0 && (firstPos === -1 || idx < firstPos)) {
-      firstPos = idx
-    }
-  }
-  if (firstPos < 0) return raw.slice(0, 64)
-  const start = Math.max(0, firstPos - 14)
-  const end = Math.min(raw.length, firstPos + 54)
-  return (start > 0 ? '…' : '') + raw.slice(start, end) + (end < raw.length ? '…' : '')
-}
-
-function ocrMatchesQuery(item: QuickClipItem): boolean {
-  if (!item.ocr_text || searchTokens.value.length === 0) return false
-  const lower = item.ocr_text.toLowerCase()
-  return searchTokens.value.some(t => lower.includes(t))
 }
 
 const renderedItems = computed(() => visibleItems.value.slice(0, renderLimit.value))
@@ -448,19 +421,17 @@ function absoluteImageURL(id?: string): string {
   }
 }
 
-async function triggerCardAction(item: QuickClipItem, mode: 'paste' | 'copy', overrideText?: string) {
-  const shouldBump = overrideText === undefined && !item.pinboard_id
-  const payload = overrideText !== undefined
-    ? { action: mode, kind: 'text', text: overrideText, imageUrl: '', filePath: '', itemId: '', bump: false }
-    : {
-        action: mode,
-        kind: item.kind,
-        text: item.text || '',
-        imageUrl: item.image_id ? absoluteImageURL(item.image_id) : '',
-        filePath: item.file_path || '',
-        itemId: item.id,
-        bump: shouldBump,
-      }
+async function triggerCardAction(item: QuickClipItem, mode: 'paste' | 'copy') {
+  const shouldBump = !item.pinboard_id
+  const payload = {
+    action: mode,
+    kind: item.kind,
+    text: item.text || '',
+    imageUrl: item.image_id ? absoluteImageURL(item.image_id) : '',
+    filePath: item.file_path || '',
+    itemId: item.id,
+    bump: shouldBump,
+  }
   if (postNative(payload)) {
     if (shouldBump) {
       pendingBumpItemId = item.id
@@ -474,7 +445,7 @@ async function triggerCardAction(item: QuickClipItem, mode: 'paste' | 'copy', ov
     api(`/api/connect/quick/items/${encodeURIComponent(item.id)}/bump`, { method: 'POST' }).catch(() => {})
   }
   // Browser preview fallback
-  if (overrideText === undefined && item.kind === 'image' && item.image_id) {
+  if (item.kind === 'image' && item.image_id) {
     try {
       const resp = await fetch(absoluteImageURL(item.image_id))
       const blob = await resp.blob()
@@ -486,7 +457,7 @@ async function triggerCardAction(item: QuickClipItem, mode: 'paste' | 'copy', ov
       }
     } catch {}
   }
-  const copyTxt = overrideText !== undefined ? overrideText : (item.text || item.ocr_text || '')
+  const copyTxt = item.text || ''
   if (copyTxt) {
     try {
       await api('/api/connect/quick/ignore-hash', { method: 'POST', body: JSON.stringify({ text: copyTxt }) }).catch(() => {})
@@ -1096,7 +1067,7 @@ onUnmounted(() => {
               ref="searchInputRef"
               v-model="searchQuery"
               class="qp-search-input"
-              placeholder="搜文字、多词空格、截图 OCR..."
+              placeholder="搜文字、链接、文件名（支持多词空格）..."
               @compositionstart="isComposing = true"
               @compositionend="isComposing = false"
               @keydown.backspace="onSearchBackspace"
@@ -1356,21 +1327,12 @@ onUnmounted(() => {
 
         <!-- Card Body -->
         <div class="qp-card-body" :class="{ 'is-img': item.kind === 'image' }">
-          <!-- Image Card with Checkerboard, Resolution Pill & OCR Hit Bar -->
+          <!-- Image Card with Checkerboard & Resolution Pill -->
           <template v-if="item.kind === 'image' && item.image_id">
             <img :src="thumbSrc(item.image_id)" alt="剪贴板图片" class="qp-img-preview" loading="lazy" decoding="async" />
             <span v-if="item.width && item.height" class="qp-res-pill mono">
               {{ item.width }} × {{ item.height }}
             </span>
-            <div v-if="item.ocr_text && ocrMatchesQuery(item)" class="qp-ocr-hit">
-              <ScanText :size="11" class="qp-ocr-ico" />
-              <span class="qp-ocr-text">
-                <template v-for="(p, pi) in highlightParts(ocrSnippetFor(item))" :key="pi">
-                  <mark v-if="p.hit" class="qp-hl-ocr">{{ p.text }}</mark>
-                  <template v-else>{{ p.text }}</template>
-                </template>
-              </span>
-            </div>
           </template>
 
           <!-- Link Card -->
@@ -1426,7 +1388,6 @@ onUnmounted(() => {
           <span class="qp-foot-meta">
             <template v-if="item.kind === 'image'">
               {{ item.width && item.height ? `${item.width}×${item.height}` : 'PNG 图片' }}
-              <span v-if="item.ocr_text" class="qp-ocr-tag">OCR</span>
             </template>
             <template v-else-if="item.kind === 'file'">
               {{ item.file_size ? fmtBytes(item.file_size) : '本地文件' }}
@@ -1439,14 +1400,6 @@ onUnmounted(() => {
             </template>
           </span>
           <div class="qp-foot-ops" @click.stop>
-            <button
-              v-if="item.kind === 'image' && item.ocr_text"
-              class="qp-mini-op"
-              title="复制图中识别文字 (OCR)"
-              @click="triggerCardAction(item, 'copy', item.ocr_text)"
-            >
-              <ScanText :size="12" />
-            </button>
             <button class="qp-mini-op" title="仅复制 (⌘C)" @click="triggerCardAction(item, 'copy')">
               <Copy :size="12" />
             </button>
@@ -1506,14 +1459,6 @@ onUnmounted(() => {
       <button class="qp-ctx-item" @click="triggerCardAction(cardMenu.item, 'copy')">
         <Copy :size="13" />
         <span>仅复制到剪贴板</span>
-      </button>
-      <button
-        v-if="cardMenu.item.kind === 'image' && cardMenu.item.ocr_text"
-        class="qp-ctx-item"
-        @click="triggerCardAction(cardMenu.item, 'copy', cardMenu.item.ocr_text); closeMenus()"
-      >
-        <ScanText :size="13" />
-        <span>复制图中文字 (OCR)</span>
       </button>
       <button v-if="cardMenu.item.kind === 'text' || cardMenu.item.kind === 'link'" class="qp-ctx-item" @click="openEditModal(cardMenu.item)">
         <Pencil :size="13" />
@@ -2112,29 +2057,6 @@ html.quick-panel-mode #app {
   color: #fff;
   font-size: 10.5px;
 }
-.qp-ocr-hit {
-  position: absolute;
-  left: 6px;
-  right: 6px;
-  bottom: 6px;
-  padding: 4px 7px;
-  border-radius: 7px;
-  background: rgba(15, 23, 42, 0.82);
-  color: #f8fafc;
-  font-size: 10.5px;
-  line-height: 1.35;
-  display: flex;
-  align-items: flex-start;
-  gap: 5px;
-}
-.qp-ocr-ico { flex-shrink: 0; margin-top: 2px; color: #38bdf8; }
-.qp-ocr-text {
-  overflow: hidden;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
-  word-break: break-all;
-}
 
 /* Search Highlight Marks */
 .qp-hl {
@@ -2148,13 +2070,6 @@ html.quick-panel-mode #app {
   color: #fff;
   border-radius: 3px;
   padding: 0 2px;
-}
-.qp-hl-ocr {
-  background: #facc15;
-  color: #0f172a;
-  border-radius: 2px;
-  padding: 0 2px;
-  font-weight: 600;
 }
 
 .qp-text-content {
@@ -2238,14 +2153,6 @@ html.quick-panel-mode #app {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-}
-.qp-ocr-tag {
-  font-size: 9.5px;
-  font-weight: 700;
-  padding: 0 4px;
-  border-radius: 4px;
-  background: rgba(14, 165, 233, 0.16);
-  color: #0284c7;
 }
 .qp-foot-ops {
   display: flex;

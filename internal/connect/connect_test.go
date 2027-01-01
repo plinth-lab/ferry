@@ -394,13 +394,12 @@ func TestQuickPanelPinboardsAndIngest(t *testing.T) {
 	pngB64 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
 	cImg, err := mgr.IngestQuickClip(IngestQuickClipReq{
 		Kind:        "image",
-		OCRText:     "订单号 20270101 ERROR",
 		ImageBase64: pngB64,
 		Width:       1,
 		Height:      1,
 		SourceApp:   "Google Chrome",
 	})
-	if err != nil || cImg.ImageID == "" || cImg.OCRText != "订单号 20270101 ERROR" {
+	if err != nil || cImg.ImageID == "" {
 		t.Fatalf("Ingest image failed: %+v err=%v", cImg, err)
 	}
 
@@ -410,7 +409,7 @@ func TestQuickPanelPinboardsAndIngest(t *testing.T) {
 		t.Fatalf("PinQuickClip failed: %+v err=%v", pinned, err)
 	}
 	title := "Ferry Repo"
-	upd, err := mgr.UpdateQuickClip(pinned.ID, &title, nil, nil)
+	upd, err := mgr.UpdateQuickClip(pinned.ID, &title, nil)
 	if err != nil || upd.Title != "Ferry Repo" {
 		t.Fatalf("UpdateQuickClip failed: %+v err=%v", upd, err)
 	}

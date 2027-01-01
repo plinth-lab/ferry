@@ -451,7 +451,7 @@ func ConnectQuickUpdateItem(id, title, text string) (string, error) {
 	}
 	t := title
 	body := text
-	item, err := cm.UpdateQuickClip(id, &t, &body, nil)
+	item, err := cm.UpdateQuickClip(id, &t, &body)
 	if err != nil {
 		return "", err
 	}
