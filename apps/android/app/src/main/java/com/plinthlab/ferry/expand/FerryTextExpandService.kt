@@ -128,7 +128,14 @@ class FerryTextExpandService : AccessibilityService() {
     private fun pasteWithClipboardRestore(node: AccessibilityNodeInfo, expanded: String) {
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return
         val prevClip = runCatching { cm.primaryClip }.getOrNull()
+        val prevText = runCatching {
+            prevClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+        }.getOrDefault("")
         runCatching {
+            FerryRepository.suppressClipboardForInternalWrite(expanded, 2_000L)
+            if (prevText.isNotBlank()) {
+                FerryRepository.suppressClipboardForInternalWrite(prevText, 2_500L)
+            }
             cm.setPrimaryClip(ClipData.newPlainText("Ferry Expand", expanded))
             node.performAction(AccessibilityNodeInfo.ACTION_PASTE)
         }

@@ -29,6 +29,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BatteryChargingFull
+import androidx.compose.material.icons.rounded.ContentPasteGo
+import androidx.compose.material.icons.rounded.Terminal
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudSync
 import androidx.compose.material.icons.rounded.Info
@@ -66,6 +68,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.plinthlab.ferry.clipboard.ClipboardSyncMode
+import com.plinthlab.ferry.clipboard.ShizukuClipboardManager
+import com.plinthlab.ferry.clipboard.ShizukuState
 import com.plinthlab.ferry.core.FerryRepository
 import com.plinthlab.ferry.core.FerryUiState
 import com.plinthlab.ferry.ui.components.InsetDivider
@@ -97,6 +102,7 @@ fun SettingsScreen(
         notifEnabled = checkNotificationsEnabled(context)
         installPkgGranted = checkCanInstallPackages(context)
         cameraGranted = checkCameraGranted(context)
+        FerryRepository.refreshShizukuStatus()
     }
 
     val notifPermLauncher = rememberLauncherForActivityResult(
@@ -234,6 +240,61 @@ fun SettingsScreen(
                             }
                         },
                     )
+
+                    InsetDivider()
+
+                    val shizukuState = state.clipboardSync.shizukuState
+                    val shizukuBadge = when (shizukuState) {
+                        ShizukuState.AUTHORIZED -> "已授权"
+                        ShizukuState.UNAUTHORIZED -> "去授权"
+                        ShizukuState.NOT_RUNNING -> "未启动"
+                        ShizukuState.NOT_INSTALLED -> "未安装"
+                    }
+                    val shizukuBadgeColor = when (shizukuState) {
+                        ShizukuState.AUTHORIZED -> FerryGreen
+                        ShizukuState.UNAUTHORIZED, ShizukuState.NOT_RUNNING -> FerryAmberDeep
+                        ShizukuState.NOT_INSTALLED -> MaterialTheme.colorScheme.onSurfaceVariant
+                    }
+                    val shizukuSub = when (shizukuState) {
+                        ShizukuState.AUTHORIZED -> when (state.clipboardSync.activeMode) {
+                            ClipboardSyncMode.SHIZUKU_REALTIME -> "Binder 零轮询实时监听就绪"
+                            ClipboardSyncMode.SHIZUKU_POLL -> "亮屏低频后台同步就绪"
+                            else -> "已授权，开启下方后台剪切板同步生效"
+                        }
+                        ShizukuState.UNAUTHORIZED -> "免 Root 后台读/写剪贴板（点击授权）"
+                        ShizukuState.NOT_RUNNING -> "请先在 Shizuku 中通过无线调试启动服务"
+                        ShizukuState.NOT_INSTALLED -> "安装 Shizuku 后解锁免 Root 后台同步（未装则自动降级前台同步）"
+                    }
+                    SettingsActionRow(
+                        icon = Icons.Rounded.Terminal,
+                        title = "Shizuku 免 Root 授权",
+                        subtitle = shizukuSub,
+                        badge = shizukuBadge,
+                        badgeColor = shizukuBadgeColor,
+                        onClick = {
+                            when (FerryRepository.refreshShizukuStatus()) {
+                                ShizukuState.AUTHORIZED -> {
+                                    onToast("Shizuku 已授权，免 Root 后台剪切板可用")
+                                }
+                                ShizukuState.UNAUTHORIZED -> {
+                                    if (!FerryRepository.requestShizukuPermission()) {
+                                        onToast("无法拉起 Shizuku 授权弹窗，请确认 Shizuku 版本 >= v11")
+                                    }
+                                }
+                                ShizukuState.NOT_RUNNING -> {
+                                    val launch = context.packageManager.getLaunchIntentForPackage(ShizukuClipboardManager.SHIZUKU_PACKAGE)
+                                    if (launch != null) {
+                                        runCatching { context.startActivity(launch) }
+                                    } else {
+                                        onToast("请打开 Shizuku 并通过无线调试启动服务")
+                                    }
+                                }
+                                ShizukuState.NOT_INSTALLED -> {
+                                    onToast("未检测到 Shizuku：安装并通过无线调试启动即可解锁后台同步")
+                                }
+                            }
+                        },
+                    )
                 }
             }
         }
@@ -276,6 +337,61 @@ fun SettingsScreen(
                             onCheckedChange = { enabled ->
                                 FerryRepository.setReceiverKeepAlive(enabled)
                                 onToast(if (enabled) "已开启局域网接收后台保活" else "已关闭后台保活")
+                            },
+                        )
+                    }
+
+                    InsetDivider()
+
+                    // Background Bidirectional Clipboard Sync (Shizuku + foreground fallback)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        val cs = state.clipboardSync
+                        val modeDesc = when {
+                            !cs.enabled -> "复制即同步电脑与设备，自动去重防回环"
+                            cs.activeMode == ClipboardSyncMode.SHIZUKU_REALTIME -> "运行中 · Shizuku 后台实时监听（双向）"
+                            cs.activeMode == ClipboardSyncMode.SHIZUKU_POLL -> "运行中 · Shizuku 亮屏后台同步（双向）"
+                            else -> "已降级 · 仅切回 Ferry 前台同步（授权 Shizuku 解锁后台）"
+                        }
+                        val previewSuffix = if (cs.enabled && cs.lastPreview.isNotBlank()) {
+                            val arrow = if (cs.lastDirection == "up") "↑" else "↓"
+                            "\n最近 $arrow ${cs.lastPreview}"
+                        } else ""
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                            modifier = Modifier.weight(1f),
+                        ) {
+                            Icon(Icons.Rounded.ContentPasteGo, null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(20.dp))
+                            Column {
+                                Text("后台剪切板实时双向同步", style = MaterialTheme.typography.titleSmall)
+                                Text(
+                                    text = modeDesc + previewSuffix,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = cs.enabled,
+                            onCheckedChange = { enabled ->
+                                FerryRepository.setBgClipboardSync(enabled)
+                                val stNow = FerryRepository.refreshShizukuStatus()
+                                if (enabled && stNow == ShizukuState.UNAUTHORIZED) {
+                                    FerryRepository.requestShizukuPermission()
+                                }
+                                onToast(
+                                    when {
+                                        !enabled -> "已关闭后台剪切板同步"
+                                        stNow == ShizukuState.AUTHORIZED -> "已开启 Shizuku 免 Root 后台剪切板实时同步"
+                                        else -> "已开启剪切板同步（未授权 Shizuku 时自动降级前台同步）"
+                                    }
+                                )
                             },
                         )
                     }

@@ -104,6 +104,10 @@ class FerryPrefs(context: Context) {
         get() = sp.getBoolean("receiver_keep_alive", true)
         set(v) = sp.edit().putBoolean("receiver_keep_alive", v).apply()
 
+    var bgClipboardSync: Boolean
+        get() = sp.getBoolean("bg_clipboard_sync", false)
+        set(v) = sp.edit().putBoolean("bg_clipboard_sync", v).apply()
+
         var receiverVisibility: String
         get() = sp.getString("receiver_visibility", "nearby") ?: "nearby"
         set(v) = sp.edit().putString("receiver_visibility", v.trim()).apply()

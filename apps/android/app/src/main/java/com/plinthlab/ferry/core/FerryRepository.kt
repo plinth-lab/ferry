@@ -20,6 +20,9 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import com.plinthlab.ferry.connect.ChatMessageEntry
+import com.plinthlab.ferry.clipboard.ClipboardSyncStatus
+import com.plinthlab.ferry.clipboard.ShizukuClipboardManager
+import com.plinthlab.ferry.clipboard.ShizukuState
 import com.plinthlab.ferry.connect.ClipboardEntry
 import com.plinthlab.ferry.connect.parseChatMessagesArray
 import com.plinthlab.ferry.connect.ConnectClient
@@ -385,6 +388,7 @@ data class FerryUiState(
     val capturePerAppOnly: Boolean = true,
     val capturePackages: Set<String> = emptySet(),
     val autoStartOnBoot: Boolean = false,
+    val clipboardSync: ClipboardSyncStatus = ClipboardSyncStatus(),
 )
 
 object FerryRepository {
@@ -410,6 +414,8 @@ object FerryRepository {
     private var multicastLock: WifiManager.MulticastLock? = null
     @Volatile
     private var lastNotifiedOfferId: String = ""
+    @Volatile
+    private var shizukuClipboard: ShizukuClipboardManager? = null
 
     fun init(context: Context) {
         appContext = context.applicationContext
@@ -432,6 +438,7 @@ object FerryRepository {
                 autoStartOnBoot = prefs.autoStartOnBoot,
             )
         }
+        initShizukuClipboard()
         registerWifiAutoHealCallback()
         scope.launch {
             ensureCoreInitialized(null)
@@ -1415,6 +1422,7 @@ object FerryRepository {
         runCatching {
             Ferrycore.setConnectEventListener(object : ConnectEventListener {
                 override fun onConnectEvent(eventJSON: String?) {
+                    handleLocalGoConnectEvent(eventJSON)
                     scope.launch { refreshLocalReceiverState() }
                 }
             })
@@ -1422,11 +1430,36 @@ object FerryRepository {
         applyLocalReceiverConfig()
     }
 
+    private fun handleLocalGoConnectEvent(eventJSON: String?) {
+        if (eventJSON.isNullOrBlank()) return
+        runCatching {
+            val ev = JSONObject(eventJSON)
+            if (ev.optString("type") == "clipboard") {
+                val payload = ev.optJSONObject("payload") ?: return@runCatching
+                val content = payload.optString("content")
+                val fromId = payload.optString("from_device_id")
+                if (content.isNotBlank() && prefs.bgClipboardSync) {
+                    shizukuClipboard?.applyRemoteClipboard(
+                        text = content,
+                        fromDeviceId = fromId,
+                        localDeviceIds = localDeviceIdentifiers(),
+                    )
+                }
+            }
+        }
+    }
+
     fun ensureLocalReceiverActiveFromService() {
         scope.launch {
             ensureCoreInitialized(null)
             if (prefs.receiverEnabled && !_state.value.receiver.running) {
                 applyLocalReceiverConfig()
+            }
+            if (prefs.bgClipboardSync) {
+                shizukuClipboard?.reconcileMonitoring()
+                if (prefs.isPaired() && sseCall == null) {
+                    startSseLoop()
+                }
             }
         }
     }
@@ -2001,6 +2034,84 @@ object FerryRepository {
         return item.coerceToText(appContext)?.toString().orEmpty()
     }
 
+    private fun initShizukuClipboard() {
+        val mgr = ShizukuClipboardManager(
+            appContext = appContext,
+            onLocalClipboardCaptured = { text -> pushLocalClipboardAuto(text) },
+        )
+        shizukuClipboard = mgr
+        mgr.init(prefs.bgClipboardSync)
+        scope.launch {
+            mgr.status.collect { st ->
+                _state.update { it.copy(clipboardSync = st) }
+            }
+        }
+    }
+
+    private fun localDeviceIdentifiers(): Set<String> {
+        return buildSet {
+            add("host")
+            val fp = prefs.localFingerprint.trim()
+            if (fp.isNotEmpty()) add(fp)
+            val name = prefs.localDeviceName.trim()
+            if (name.isNotEmpty()) add(name)
+        }
+    }
+
+    private suspend fun pushLocalClipboardAuto(text: String): Result<Unit> = withContext(Dispatchers.IO) {
+        val clean = text.trim()
+        if (clean.isEmpty()) return@withContext Result.success(Unit)
+        var pushedRemote = false
+        var lastErr: Exception? = null
+        if (prefs.isPaired()) {
+            try {
+                connectClient.pushClipboard(prefs.hostIp, prefs.hostPort, prefs.deviceToken, text)
+                pushedRemote = true
+            } catch (e: Exception) {
+                lastErr = e
+            }
+        }
+        if (!pushedRemote && coreInitialized) {
+            runCatching { Ferrycore.connectSendMessage("personal", text, true) }
+                .onSuccess { pushedRemote = true }
+                .onFailure { if (lastErr == null && it is Exception) lastErr = it }
+        }
+        if (pushedRemote) {
+            runCatching { refreshChatMessages() }
+            Result.success(Unit)
+        } else {
+            Result.failure(lastErr ?: IllegalStateException("未配对电脑或未开启剪贴板互通"))
+        }
+    }
+
+    fun setBgClipboardSync(enabled: Boolean) {
+        prefs.bgClipboardSync = enabled
+        if (enabled && !prefs.receiverKeepAlive) {
+            setReceiverKeepAlive(true)
+        }
+        shizukuClipboard?.setEnabled(enabled)
+        if (enabled && prefs.isPaired() && sseCall == null) {
+            startSseLoop()
+        }
+        scope.launch { syncKeepAliveService() }
+    }
+
+    fun refreshShizukuStatus(): ShizukuState {
+        return shizukuClipboard?.refreshShizukuState() ?: ShizukuState.NOT_INSTALLED
+    }
+
+    fun requestShizukuPermission(): Boolean {
+        return shizukuClipboard?.requestShizukuPermission() ?: false
+    }
+
+    fun onAppWindowFocused() {
+        shizukuClipboard?.onAppWindowFocused()
+    }
+
+    fun suppressClipboardForInternalWrite(text: String, durationMs: Long = 2_000L) {
+        shizukuClipboard?.suppressInternalWrite(text, durationMs)
+    }
+
     fun selectChatGroup(groupId: String) {
         _state.update { it.copy(activeChatGroupId = groupId) }
         scope.launch { refreshChatMessages(groupId) }
@@ -2142,7 +2253,18 @@ object FerryRepository {
             ip = ip,
             port = port,
             token = tok,
-            onEvent = { type ->
+            onEvent = { type, payload ->
+                if (type == "clipboard" && payload != null && prefs.bgClipboardSync) {
+                    val content = payload.optString("content")
+                    val fromId = payload.optString("from_device_id")
+                    if (content.isNotBlank()) {
+                        shizukuClipboard?.applyRemoteClipboard(
+                            text = content,
+                            fromDeviceId = fromId,
+                            localDeviceIds = localDeviceIdentifiers(),
+                        )
+                    }
+                }
                 if (type in setOf("clipboard", "clipboard_cleared", "message_added", "messages_cleared", "file_added", "file_deleted", "device_updated", "status_changed")) {
                     scope.launch { refreshChatMessages() }
                     scope.launch { refreshDesktopAll() }

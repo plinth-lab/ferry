@@ -91,11 +91,17 @@ class FerryConnectService : Service() {
         }
         val addrText = if (ip.isNotBlank()) "$ip:$port" else ":$port"
         val pinSuffix = if (pin.isNotBlank()) " · 码 $pin" else ""
+        val clipMode = FerryRepository.state.value.clipboardSync.activeMode
+        val clipSuffix = when (clipMode) {
+            com.plinthlab.ferry.clipboard.ClipboardSyncMode.SHIZUKU_REALTIME -> " · Shizuku 剪贴板实时同步"
+            com.plinthlab.ferry.clipboard.ClipboardSyncMode.SHIZUKU_POLL -> " · Shizuku 剪贴板同步"
+            else -> ""
+        }
 
         return NotificationCompat.Builder(this, CHANNEL_STATUS_ID)
             .setSmallIcon(R.drawable.ic_ferry_tile)
             .setContentTitle("Ferry 局域网接收待命中")
-            .setContentText("$visLabel · $addrText$pinSuffix")
+            .setContentText("$visLabel · $addrText$pinSuffix$clipSuffix")
             .setOngoing(true)
             .setSilent(true)
             .setPriority(NotificationCompat.PRIORITY_LOW)

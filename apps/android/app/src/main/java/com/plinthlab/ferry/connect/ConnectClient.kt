@@ -481,7 +481,7 @@ class ConnectClient {
         ip: String,
         port: Int,
         token: String,
-        onEvent: (type: String) -> Unit,
+        onEvent: (type: String, payload: JSONObject?) -> Unit,
         onClosed: () -> Unit,
     ): okhttp3.Call {
         val req = Request.Builder()
@@ -501,8 +501,9 @@ class ConnectClient {
                         if (line.startsWith("data:")) {
                             val payload = line.removePrefix("data:").trim()
                             runCatching {
-                                val type = JSONObject(payload).optString("type")
-                                if (type.isNotBlank()) onEvent(type)
+                                val obj = JSONObject(payload)
+                                val type = obj.optString("type")
+                                if (type.isNotBlank()) onEvent(type, obj.optJSONObject("payload"))
                             }
                         }
                     }
