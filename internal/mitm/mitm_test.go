@@ -2,17 +2,23 @@ package mitm
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
 	"crypto/tls"
-	"fmt"
 	"crypto/x509"
+	"encoding/hex"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"ferry/internal/config"
 )
@@ -386,4 +392,524 @@ func TestCONNECTTunnelProtocolSniffing(t *testing.T) {
 	if err != nil || string(reply[:n]) != "PONG:HELLO_TCP" {
 		t.Fatalf("raw TCP passthrough mismatch: got %q err=%v", string(reply[:n]), err)
 	}
+}
+
+
+func verifyFlowStoreInvariants(t *testing.T, fs *FlowStore) {
+	t.Helper()
+	fs.mu.RLock()
+	defer fs.mu.RUnlock()
+	if len(fs.records) > fs.maxSize {
+		t.Fatalf("records count %d exceeds maxSize %d", len(fs.records), fs.maxSize)
+	}
+	if len(fs.records) != len(fs.byID) || len(fs.records) != len(fs.sizes) {
+		t.Fatalf("index desync: records=%d byID=%d sizes=%d", len(fs.records), len(fs.byID), len(fs.sizes))
+	}
+	var recomputed int64
+	for _, r := range fs.records {
+		if r == nil {
+			t.Fatalf("nil record in slice")
+		}
+		if fs.byID[r.ID] != r {
+			t.Fatalf("byID mismatch for %s", r.ID)
+		}
+		est := estimateRecordBytes(r)
+		if fs.sizes[r.ID] != est {
+			t.Fatalf("size mismatch for %s: tracked=%d estimated=%d", r.ID, fs.sizes[r.ID], est)
+		}
+		recomputed += est
+	}
+	if recomputed != fs.totalBytes {
+		t.Fatalf("totalBytes drift: tracked=%d recomputed=%d", fs.totalBytes, recomputed)
+	}
+	if fs.totalBytes > fs.maxBytes {
+		t.Fatalf("totalBytes %d exceeds hard maxBytes %d", fs.totalBytes, fs.maxBytes)
+	}
+}
+
+func TestFlowStoreHardByteLimitAndEviction(t *testing.T) {
+	def := NewFlowStore(500)
+	if def.MaxBytes() != 32*1024*1024 {
+		t.Fatalf("expected default FlowStore limit 32 MiB, got %d", def.MaxBytes())
+	}
+
+	const budget int64 = 64 * 1024
+	fs := NewFlowStoreWithLimit(500, budget)
+	baseURL := "https:" + "//example.local"
+
+	// Insert 20 records with ~8 KiB response bodies each (total ~160 KiB > 64 KiB budget).
+	payload := strings.Repeat("A", 8*1024)
+	for i := 1; i <= 20; i++ {
+		id := fmt.Sprintf("f-%d", i)
+		fs.Save(&FlowRecord{
+			ID:       id,
+			Seq:      int64(i),
+			Method:   "GET",
+			Host:     "example.local",
+			URL:      fmt.Sprintf("%s/item/%d", baseURL, i),
+			RespBody: payload,
+			RespSize: int64(len(payload)),
+		})
+		verifyFlowStoreInvariants(t, fs)
+	}
+
+	if fs.TotalBytes() > budget {
+		t.Fatalf("TotalBytes %d exceeded budget %d", fs.TotalBytes(), budget)
+	}
+	if fs.Count() >= 20 || fs.Count() < 5 {
+		t.Fatalf("expected FIFO byte eviction to keep ~7 records, got %d", fs.Count())
+	}
+	if _, ok := fs.Get("f-1"); ok {
+		t.Fatalf("expected oldest record f-1 to be evicted")
+	}
+	if _, ok := fs.Get("f-20"); !ok {
+		t.Fatalf("expected newest record f-20 to be retained")
+	}
+
+	// Updating an existing record in-place with a much larger body must evict older entries and stay <= budget.
+	bigUpdate := strings.Repeat("B", 36*1024)
+	fs.Save(&FlowRecord{
+		ID:       "f-20",
+		Seq:      20,
+		Method:   "GET",
+		Host:     "example.local",
+		URL:      baseURL + "/item/20",
+		RespBody: bigUpdate,
+		RespSize: int64(len(bigUpdate)),
+	})
+	verifyFlowStoreInvariants(t, fs)
+	if got, ok := fs.Get("f-20"); !ok || len(got.RespBody) != len(bigUpdate) {
+		t.Fatalf("expected updated f-20 to survive eviction with full 36 KiB body")
+	}
+
+	// Single record exceeding entire store budget must be trimmed at valid UTF-8 boundary and marked truncated.
+	utf8Huge := strings.Repeat("中", 30*1024) // ~90 KiB > 64 KiB budget
+	fs.Save(&FlowRecord{
+		ID:       "f-huge",
+		Seq:      21,
+		Method:   "POST",
+		Host:     "example.local",
+		URL:      baseURL + "/huge",
+		RespBody: utf8Huge,
+		RespSize: int64(len(utf8Huge)),
+	})
+	verifyFlowStoreInvariants(t, fs)
+	gotHuge, ok := fs.Get("f-huge")
+	if !ok {
+		t.Fatalf("expected f-huge to be saved within budget")
+	}
+	if !gotHuge.RespTruncated || !utf8.ValidString(gotHuge.RespBody) {
+		t.Fatalf("expected f-huge to be valid UTF-8 and marked truncated")
+	}
+
+	// Dynamic SetMaxBytes shrink + Clear
+	fs.SetMaxBytes(16 * 1024)
+	verifyFlowStoreInvariants(t, fs)
+	fs.Clear()
+	verifyFlowStoreInvariants(t, fs)
+	if fs.Count() != 0 || fs.TotalBytes() != 0 {
+		t.Fatalf("expected empty store after Clear, got count=%d bytes=%d", fs.Count(), fs.TotalBytes())
+	}
+}
+
+func TestFlowStoreConcurrencyAndRace(t *testing.T) {
+	fs := NewFlowStoreWithLimit(120, 256*1024)
+	ch := fs.Subscribe()
+	defer fs.Unsubscribe(ch)
+	raceBase := "https:" + "//race.local"
+
+	var wg sync.WaitGroup
+	// 10 writer goroutines saving new and updated records concurrently
+	for g := 0; g < 10; g++ {
+		wg.Add(1)
+		go func(worker int) {
+			defer wg.Done()
+			body := strings.Repeat(fmt.Sprintf("%d", worker), 4096)
+			for i := 0; i < 40; i++ {
+				id, seq := fs.NextID()
+				fs.Save(&FlowRecord{
+					ID:          id,
+					Seq:         seq,
+					Method:      "POST",
+					Host:        "race.local",
+					URL:         fmt.Sprintf("%s/%d/%d", raceBase, worker, i),
+					ReqHeaders:  map[string]string{"X-Worker": fmt.Sprintf("%d", worker)},
+					RespHeaders: map[string]string{"Content-Type": "text/plain"},
+					ReqBody:     body[:512],
+					RespBody:    body,
+					ReqSize:     512,
+					RespSize:    int64(len(body)),
+				})
+				if i%5 == 0 {
+					// Simulate streaming completion update on same ID
+					fs.Save(&FlowRecord{
+						ID:       id,
+						Seq:      seq,
+						Method:   "POST",
+						Host:     "race.local",
+						URL:      fmt.Sprintf("%s/%d/%d", raceBase, worker, i),
+						RespBody: body + body,
+						RespSize: int64(len(body) * 2),
+					})
+				}
+			}
+		}(g)
+	}
+	// 4 reader + limit adjuster goroutines
+	for r := 0; r < 4; r++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				_ = fs.List("race")
+				_ = fs.AllRecords()
+				_ = fs.Count()
+				_ = fs.TotalBytes()
+				if idx == 0 && i%10 == 0 {
+					fs.SetMaxBytes(192*1024 + int64((i%3)*32*1024))
+				}
+				select {
+				case <-ch:
+				default:
+				}
+			}
+		}(r)
+	}
+	wg.Wait()
+	verifyFlowStoreInvariants(t, fs)
+}
+
+func makeDeterministicBytes(n int) []byte {
+	b := make([]byte, n)
+	for i := range b {
+		b[i] = byte((i*31 + 17) & 0xff)
+	}
+	return b
+}
+
+func sha256Hex(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestMITM_LargeFileStreamingZeroTruncation(t *testing.T) {
+	const binSize = 6 * 1024 * 1024    // 6 MiB binary download (> 4 MiB maxProcessBodyBytes)
+	const txtSize = 5 * 1024 * 1024    // 5 MiB chunked text download matching a rewrite rule
+	const uploadSize = 5 * 1024 * 1024 // 5 MiB binary upload
+	const gzipPlainSize = 5 * 1024 * 1024
+
+	binPayload := makeDeterministicBytes(binSize)
+	binHash := sha256Hex(binPayload)
+
+	txtPayload := bytes.Repeat([]byte("0123456789abcdef\n"), txtSize/17+1)[:txtSize]
+	txtHash := sha256Hex(txtPayload)
+
+	uploadPayload := makeDeterministicBytes(uploadSize)
+	uploadHash := sha256Hex(uploadPayload)
+
+	gzipPlain := bytes.Repeat([]byte("ferry-stream-line-payload-0123456789\n"), gzipPlainSize/37+1)[:gzipPlainSize]
+	gzipPlainHash := sha256Hex(gzipPlain)
+	var gzBuf bytes.Buffer
+	gzw := gzip.NewWriter(&gzBuf)
+	_, _ = gzw.Write(gzipPlain)
+	_ = gzw.Close()
+	gzipWire := gzBuf.Bytes()
+
+	backend := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/large-bin":
+			w.Header().Set("Content-Type", "application/octet-stream")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(binPayload)))
+			_, _ = w.Write(binPayload)
+		case "/large-rewrite":
+			// Deliberately chunked (unknown Content-Length) to exercise >4 MiB readUpTo overflow stitch!
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			fl, _ := w.(http.Flusher)
+			for off := 0; off < len(txtPayload); off += 64 * 1024 {
+				end := off + 64*1024
+				if end > len(txtPayload) {
+					end = len(txtPayload)
+				}
+				_, _ = w.Write(txtPayload[off:end])
+				if fl != nil {
+					fl.Flush()
+				}
+			}
+		case "/large-gzip":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", fmt.Sprintf("%d", len(gzipWire)))
+			_, _ = w.Write(gzipWire)
+		case "/large-upload":
+			h := sha256.New()
+			n, err := io.Copy(h, r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = fmt.Fprintf(w, "%d:%s", n, hex.EncodeToString(h.Sum(nil)))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer backend.Close()
+
+	store, err := config.OpenStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.Update(func(s *config.Settings) error {
+		s.MitmEnabled = true
+		s.MitmPort = pickFreePort(t)
+		s.MitmAllowlist = []string{"127.0.0.1"}
+		s.MitmRules = []config.MitmRule{
+			{
+				ID:          "r-large-rewrite",
+				Name:        "Broad Text Rewrite",
+				Enabled:     true,
+				Action:      "rewrite",
+				URLPattern:  "/large-",
+				ReplaceFind: "NON_EXISTENT_TOKEN",
+				ReplaceWith: "PATCHED",
+			},
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, err := NewManager(store)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr.SetDirectUpstream(true)
+	if err := mgr.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	defer mgr.Stop()
+
+	pool := x509.NewCertPool()
+	pool.AppendCertsFromPEM(mgr.CA().CertPEM())
+	client := &http.Client{
+		Timeout: 30 * time.Second,
+		Transport: &http.Transport{
+			Proxy:              http.ProxyURL(&url.URL{Scheme: "http", Host: mgr.Status().ListenAddr}),
+			TLSClientConfig:    &tls.Config{RootCAs: pool},
+			DisableCompression: true,
+		},
+	}
+
+	// 1. 6 MiB binary download over HTTPS MITM
+	resp, err := client.Get(backend.URL + "/large-bin")
+	if err != nil {
+		t.Fatalf("GET /large-bin failed: %v", err)
+	}
+	gotBin, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll /large-bin: %v", err)
+	}
+	if len(gotBin) != binSize || sha256Hex(gotBin) != binHash {
+		t.Fatalf("6 MiB binary download corrupted/truncated: len=%d want=%d", len(gotBin), binSize)
+	}
+
+	// 2. 5 MiB chunked text download hitting >4 MiB rewrite overflow stitch
+	resp, err = client.Get(backend.URL + "/large-rewrite")
+	if err != nil {
+		t.Fatalf("GET /large-rewrite failed: %v", err)
+	}
+	gotTxt, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll /large-rewrite: %v", err)
+	}
+	if len(gotTxt) != txtSize || sha256Hex(gotTxt) != txtHash {
+		t.Fatalf("5 MiB chunked rewrite overflow corrupted/truncated: len=%d want=%d", len(gotTxt), txtSize)
+	}
+
+	// 3. 5 MiB decompressed gzip download under active rewrite rule (must NOT truncate at 4 MiB!)
+	resp, err = client.Get(backend.URL + "/large-gzip")
+	if err != nil {
+		t.Fatalf("GET /large-gzip failed: %v", err)
+	}
+	gotGzipWire, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatalf("ReadAll /large-gzip: %v", err)
+	}
+	if !strings.EqualFold(resp.Header.Get("Content-Encoding"), "gzip") {
+		t.Fatalf("expected Content-Encoding: gzip preserved on >4 MiB gunzip overflow, got %q", resp.Header.Get("Content-Encoding"))
+	}
+	gzr, err := gzip.NewReader(bytes.NewReader(gotGzipWire))
+	if err != nil {
+		t.Fatalf("gzip.NewReader on /large-gzip: %v", err)
+	}
+	gotGzipPlain, err := io.ReadAll(gzr)
+	_ = gzr.Close()
+	if err != nil || len(gotGzipPlain) != gzipPlainSize || sha256Hex(gotGzipPlain) != gzipPlainHash {
+		t.Fatalf("5 MiB gzip download corrupted/truncated: len=%d want=%d err=%v", len(gotGzipPlain), gzipPlainSize, err)
+	}
+
+	// 4. 5 MiB binary upload over HTTPS MITM
+	resp, err = client.Post(backend.URL+"/large-upload", "application/octet-stream", bytes.NewReader(uploadPayload))
+	if err != nil {
+		t.Fatalf("POST /large-upload failed: %v", err)
+	}
+	gotUpResp, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	wantUpResp := fmt.Sprintf("%d:%s", uploadSize, uploadHash)
+	if string(gotUpResp) != wantUpResp {
+		t.Fatalf("5 MiB upload mismatch: got=%q want=%q", string(gotUpResp), wantUpResp)
+	}
+
+	// Verify FlowStore recorded exact int64 sizes while capping in-memory usage well below 32 MiB
+	verifyFlowStoreInvariants(t, mgr.Flows())
+	binFlows := mgr.Flows().List("/large-bin")
+	if len(binFlows) == 0 {
+		t.Fatalf("missing /large-bin flow record")
+	}
+	binRec, ok := mgr.Flows().Get(binFlows[0].ID)
+	if !ok || binRec.RespSize != binSize || !binRec.RespTruncated {
+		t.Fatalf("unexpected /large-bin record: size=%d trunc=%v", binRec.RespSize, binRec.RespTruncated)
+	}
+	upFlows := mgr.Flows().List("/large-upload")
+	if len(upFlows) == 0 {
+		t.Fatalf("missing /large-upload flow record")
+	}
+	upRec, ok := mgr.Flows().Get(upFlows[0].ID)
+	if !ok || upRec.ReqSize != uploadSize || !upRec.ReqTruncated {
+		t.Fatalf("unexpected /large-upload record: reqSize=%d reqTrunc=%v", upRec.ReqSize, upRec.ReqTruncated)
+	}
+	if st := mgr.Status(); st.FlowMaxBytes != DefaultMaxFlowStoreBytes || st.FlowBytes <= 0 || st.FlowBytes > DefaultMaxFlowStoreBytes {
+		t.Fatalf("unexpected Status memory metrics: bytes=%d max=%d", st.FlowBytes, st.FlowMaxBytes)
+	}
+}
+
+func TestMITM_SSEStreamingRealTimeAndZeroTruncation(t *testing.T) {
+	runSSECase := func(t *testing.T, useHTTPS bool) {
+		t.Helper()
+		firstChunkAck := make(chan struct{})
+		handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			fl, ok := w.(http.Flusher)
+			if !ok {
+				http.Error(w, "no flusher", 500)
+				return
+			}
+			_, _ = io.WriteString(w, "data: chunk-1\n\n")
+			fl.Flush()
+
+			// Block until client actually receives chunk-1 through MITM proxy!
+			// If MITM buffered the response, this would deadlock and fail immediately.
+			select {
+			case <-firstChunkAck:
+			case <-time.After(4 * time.Second):
+				return
+			}
+			_, _ = io.WriteString(w, "data: chunk-2\n\n")
+			fl.Flush()
+			_, _ = io.WriteString(w, "data: chunk-3-done\n\n")
+			fl.Flush()
+		})
+
+		var srv *httptest.Server
+		if useHTTPS {
+			srv = httptest.NewTLSServer(handler)
+		} else {
+			srv = httptest.NewServer(handler)
+		}
+		defer srv.Close()
+
+		store, err := config.OpenStore(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = store.Update(func(s *config.Settings) error {
+			s.MitmEnabled = true
+			s.MitmPort = pickFreePort(t)
+			s.MitmAllowlist = []string{"127.0.0.1"}
+			// Add a matching rewrite rule to verify SSE ALWAYS bypasses body buffering
+			s.MitmRules = []config.MitmRule{
+				{
+					ID:             "r-sse-hdr",
+					Name:           "SSE Header Tag",
+					Enabled:        true,
+					Action:         "rewrite",
+					URLPattern:     "/events",
+					SetRespHeaders: map[string]string{"X-Ferry-SSE": "live"},
+					ReplaceFind:    "should-not-buffer-sse",
+					ReplaceWith:    "noop",
+				},
+			}
+			return nil
+		})
+		mgr, err := NewManager(store)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mgr.SetDirectUpstream(true)
+		if err := mgr.Sync(); err != nil {
+			t.Fatal(err)
+		}
+		defer mgr.Stop()
+
+		pool := x509.NewCertPool()
+		pool.AppendCertsFromPEM(mgr.CA().CertPEM())
+		client := &http.Client{
+			Timeout: 10 * time.Second,
+			Transport: &http.Transport{
+				Proxy:           http.ProxyURL(&url.URL{Scheme: "http", Host: mgr.Status().ListenAddr}),
+				TLSClientConfig: &tls.Config{RootCAs: pool},
+			},
+		}
+
+		req, _ := http.NewRequest(http.MethodGet, srv.URL+"/events", nil)
+		req.Header.Set("Accept", "text/event-stream")
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("SSE request failed: %v", err)
+		}
+		defer resp.Body.Close()
+
+		if resp.Header.Get("X-Ferry-SSE") != "live" {
+			t.Fatalf("expected header rewrite preserved on SSE, got %q", resp.Header.Get("X-Ferry-SSE"))
+		}
+
+		br := bufio.NewReader(resp.Body)
+		line1, err := br.ReadString('\n')
+		if err != nil || strings.TrimSpace(line1) != "data: chunk-1" {
+			t.Fatalf("did not receive real-time chunk-1: line=%q err=%v", line1, err)
+		}
+		// Consume blank SSE separator line, then signal backend to release remaining chunks
+		_, _ = br.ReadString('\n')
+		close(firstChunkAck)
+
+		rest, err := io.ReadAll(br)
+		if err != nil {
+			t.Fatalf("ReadAll remaining SSE chunks: %v", err)
+		}
+		full := line1 + "\n" + string(rest)
+		if !strings.Contains(full, "data: chunk-2") || !strings.Contains(full, "data: chunk-3-done") {
+			t.Fatalf("SSE stream truncated: %q", full)
+		}
+
+		// Verify FlowStore captured exact final SSE body & size
+		flows := mgr.Flows().List("/events")
+		if len(flows) == 0 {
+			t.Fatalf("expected /events flow in FlowStore")
+		}
+		detail, ok := mgr.Flows().Get(flows[0].ID)
+		if !ok {
+			t.Fatalf("missing /events flow detail")
+		}
+		if detail.RespSize != int64(len(full)) || !strings.Contains(detail.RespBody, "chunk-3-done") {
+			t.Fatalf("unexpected captured SSE flow: size=%d want=%d body=%q", detail.RespSize, len(full), detail.RespBody)
+		}
+	}
+
+	t.Run("HTTPS_MITM_SSE", func(t *testing.T) { runSSECase(t, true) })
+	t.Run("HTTP_Proxy_SSE", func(t *testing.T) { runSSECase(t, false) })
 }

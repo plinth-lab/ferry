@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-	"unicode/utf8"
 
 	"ferry/internal/config"
 )
@@ -39,6 +38,8 @@ type Status struct {
 	SmartBypassList    []string `json:"smart_bypass_list"`
 	ActiveTunnels      int      `json:"active_tunnels"`
 	FlowCount          int      `json:"flow_count"`
+	FlowBytes          int64    `json:"flow_bytes"`
+	FlowMaxBytes       int64    `json:"flow_max_bytes"`
 	PendingBreakpoints int      `json:"pending_breakpoints"`
 	RuleCount          int      `json:"rule_count"`
 	CAFingerprint      string   `json:"ca_fingerprint"`
@@ -63,6 +64,10 @@ type Manager struct {
 	upstreamOverride string
 	directUpstream   bool
 	lastError        string
+
+	transportMu  sync.Mutex
+	transportKey string
+	upstreamTr   *http.Transport
 
 	tunnelsMu      sync.Mutex
 	tunnels        map[string]map[*activeTunnel]struct{}
@@ -188,6 +193,13 @@ func (m *Manager) stopLocked() {
 		_ = m.listener.Close()
 		m.listener = nil
 	}
+	m.transportMu.Lock()
+	if m.upstreamTr != nil {
+		m.upstreamTr.CloseIdleConnections()
+		m.upstreamTr = nil
+		m.transportKey = ""
+	}
+	m.transportMu.Unlock()
 	m.running = false
 	m.listenAddr = ""
 }
@@ -222,6 +234,8 @@ func (m *Manager) Status() Status {
 		SmartBypassList:    DefaultSmartBypassList(),
 		ActiveTunnels:      m.activeTunnelCount(),
 		FlowCount:          m.flows.Count(),
+		FlowBytes:          m.flows.TotalBytes(),
+		FlowMaxBytes:       m.flows.MaxBytes(),
 		PendingBreakpoints: m.bps.Count(),
 		RuleCount:          len(st.MitmRules),
 		CAFingerprint:      m.ca.Fingerprint(),
@@ -247,19 +261,31 @@ func (m *Manager) upstreamProxyAddr() string {
 	return fmt.Sprintf("127.0.0.1:%d", st.MixedPort)
 }
 
-func (m *Manager) newUpstreamTransport() *http.Transport {
+func (m *Manager) getUpstreamTransport() *http.Transport {
+	up := m.upstreamProxyAddr()
+	m.transportMu.Lock()
+	defer m.transportMu.Unlock()
+	if m.upstreamTr != nil && m.transportKey == up {
+		return m.upstreamTr
+	}
+	if m.upstreamTr != nil {
+		m.upstreamTr.CloseIdleConnections()
+	}
 	tr := &http.Transport{
 		TLSClientConfig:       &tls.Config{InsecureSkipVerify: true},
 		ForceAttemptHTTP2:     false,
 		DisableCompression:    true,
 		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   16,
 		IdleConnTimeout:       30 * time.Second,
 		ResponseHeaderTimeout: 30 * time.Second,
 	}
-	if up := m.upstreamProxyAddr(); up != "" {
+	if up != "" {
 		proxyURL := &url.URL{Scheme: "http", Host: up}
 		tr.Proxy = http.ProxyURL(proxyURL)
 	}
+	m.upstreamTr = tr
+	m.transportKey = up
 	return tr
 }
 
@@ -527,7 +553,7 @@ func (m *Manager) serveProxyHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	r.URL, _ = url.Parse(fullURL)
 
-	resp, err := m.executeHTTPTransaction(r, scheme, r.RemoteAddr)
+	resp, streamMode, err := m.executeHTTPTransaction(r, scheme, r.RemoteAddr)
 	if err != nil {
 		http.Error(w, "Ferry MITM error: "+err.Error(), http.StatusBadGateway)
 		return
@@ -536,7 +562,11 @@ func (m *Manager) serveProxyHTTP(w http.ResponseWriter, r *http.Request) {
 
 	copyResponseHeaders(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	_, _ = io.Copy(w, resp.Body)
+	if streamMode {
+		copyWithFlush(w, resp.Body)
+	} else {
+		_, _ = io.Copy(w, resp.Body)
+	}
 }
 
 func (m *Manager) serveMagicCAPortal(w http.ResponseWriter, r *http.Request) {
@@ -662,7 +692,7 @@ func (m *Manager) handleConnect(w http.ResponseWriter, r *http.Request) {
 		req.URL.Host = reqHost
 		req.RequestURI = ""
 
-		resp, txErr := m.executeHTTPTransaction(req, "https", r.RemoteAddr)
+		resp, streamMode, txErr := m.executeHTTPTransaction(req, "https", r.RemoteAddr)
 		if txErr != nil {
 			errResp := &http.Response{
 				StatusCode: http.StatusBadGateway,
@@ -674,8 +704,7 @@ func (m *Manager) handleConnect(w http.ResponseWriter, r *http.Request) {
 			_ = errResp.Write(tlsConn)
 			return
 		}
-		closeAfter := req.Close || resp.Close
-		_ = resp.Write(tlsConn)
+		closeAfter := writeRawHTTPResponse(tlsConn, req, resp, streamMode)
 		_ = resp.Body.Close()
 		if closeAfter {
 			return
@@ -745,7 +774,7 @@ func (m *Manager) servePlainHTTPInTunnel(clientConn net.Conn, reader *bufio.Read
 		req.Host = reqHost
 		req.RequestURI = ""
 
-		resp, txErr := m.executeHTTPTransaction(req, "http", remoteAddr)
+		resp, streamMode, txErr := m.executeHTTPTransaction(req, "http", remoteAddr)
 		if txErr != nil {
 			errResp := &http.Response{
 				StatusCode: http.StatusBadGateway,
@@ -757,8 +786,7 @@ func (m *Manager) servePlainHTTPInTunnel(clientConn net.Conn, reader *bufio.Read
 			_ = errResp.Write(clientConn)
 			return
 		}
-		closeAfter := req.Close || resp.Close
-		_ = resp.Write(clientConn)
+		closeAfter := writeRawHTTPResponse(clientConn, req, resp, streamMode)
 		_ = resp.Body.Close()
 		if closeAfter {
 			return
@@ -834,8 +862,8 @@ func (m *Manager) handlePassthroughEstablished(clientConn net.Conn, targetAddr, 
 	}()
 	wg.Wait()
 
-	rec.ReqSize = int(upBytes)
-	rec.RespSize = int(downBytes)
+	rec.ReqSize = upBytes
+	rec.RespSize = downBytes
 	rec.DurationMs = time.Since(started).Milliseconds()
 	m.flows.Save(rec)
 }
@@ -878,15 +906,10 @@ type bufferedConn struct {
 
 func (b *bufferedConn) Read(p []byte) (int, error) { return b.r.Read(p) }
 
-func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr string) (*http.Response, error) {
+func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr string) (*http.Response, bool, error) {
 	started := time.Now()
 	id, seq := m.flows.NextID()
 	st := m.store.Get()
-
-	reqBodyBytes, reqTrunc := readCapped(req.Body, maxProcessBodyBytes)
-	if req.Body != nil {
-		_ = req.Body.Close()
-	}
 
 	fullURL := req.URL.String()
 	hostName := stripPort(req.Host)
@@ -894,28 +917,12 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 		hostName = stripPort(req.URL.Host)
 	}
 
-	rec := &FlowRecord{
-		ID:           id,
-		Seq:          seq,
-		StartedAt:    started.UnixMilli(),
-		ClientIP:     stripPort(remoteAddr),
-		Scheme:       scheme,
-		Method:       req.Method,
-		Host:         hostName,
-		Path:         req.URL.RequestURI(),
-		URL:          fullURL,
-		Decrypted:    true,
-		ReqHeaders:   flattenHeaders(req.Header),
-		ReqBody:      formatBodyForStore(reqBodyBytes),
-		ReqSize:      len(reqBodyBytes),
-		ReqTruncated: reqTrunc || len(reqBodyBytes) > maxCaptureBodyBytes,
-	}
-
-	// Collect matched enabled rules.
+	// Collect matched enabled rules before reading bodies so streaming & large uploads bypass buffering.
 	var mockRule *config.MitmRule
 	var rewriteRules []config.MitmRule
 	var bpReqRule *config.MitmRule
 	var bpRespRule *config.MitmRule
+	hasRespReplace := false
 
 	for i := range st.MitmRules {
 		rule := st.MitmRules[i]
@@ -936,6 +943,9 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 			}
 		case "rewrite":
 			rewriteRules = append(rewriteRules, rule)
+			if rule.ReplaceFind != "" {
+				hasRespReplace = true
+			}
 		case "breakpoint":
 			ph := strings.ToLower(strings.TrimSpace(rule.Phase))
 			if ph == "" || ph == "both" || ph == "request" {
@@ -953,6 +963,20 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 		}
 	}
 
+	rec := &FlowRecord{
+		ID:         id,
+		Seq:        seq,
+		StartedAt:  started.UnixMilli(),
+		ClientIP:   stripPort(remoteAddr),
+		Scheme:     scheme,
+		Method:     req.Method,
+		Host:       hostName,
+		Path:       req.URL.RequestURI(),
+		URL:        fullURL,
+		Decrypted:  true,
+		ReqHeaders: flattenHeaders(req.Header),
+	}
+
 	// 1. Apply Rewrite rules on request headers.
 	for _, rr := range rewriteRules {
 		for k, v := range rr.SetReqHeaders {
@@ -967,8 +991,29 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 		}
 	}
 
-	// 2. Request-phase Breakpoint.
+	// 2. Prepare request body (lossless streaming by default; bounded probe only when request breakpoint is active).
+	reqCapLimit := captureLimitForContentType(req.Header.Get("Content-Type"))
+	var outReqBody io.ReadCloser
+	var outReqLen int64 = req.ContentLength
+	var reqStreamCap *captureReadCloser
+
+	hasReqBody := req.Body != nil && req.Body != http.NoBody && req.ContentLength != 0
 	if bpReqRule != nil {
+		var reqBodyBytes []byte
+		var reqExceeded bool
+		if hasReqBody {
+			reqBodyBytes, reqExceeded, _ = readUpTo(req.Body, maxProcessBodyBytes)
+			if !reqExceeded {
+				_ = req.Body.Close()
+			}
+		} else if req.Body != nil {
+			_ = req.Body.Close()
+		}
+
+		bpPreview := reqBodyBytes
+		if reqExceeded && len(bpPreview) > maxProcessBodyBytes {
+			bpPreview = bpPreview[:maxProcessBodyBytes]
+		}
 		dec := m.bps.Wait(PendingBreakpoint{
 			FlowID:   id,
 			RuleName: bpReqRule.Name,
@@ -976,41 +1021,99 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 			Method:   req.Method,
 			URL:      fullURL,
 			Headers:  flattenHeaders(req.Header),
-			Body:     string(reqBodyBytes),
+			Body:     string(bpPreview),
 		})
 		if dec.Action == "abort" {
+			if reqExceeded && req.Body != nil {
+				_ = req.Body.Close()
+			}
+			rec.ReqHeaders = flattenHeaders(req.Header)
+			rec.ReqBody = formatBodyForStoreWithSize(bpPreview, int64(len(bpPreview)), reqExceeded)
+			rec.ReqSize = int64(len(bpPreview))
+			rec.ReqTruncated = reqExceeded || len(bpPreview) > maxCaptureBodyBytes
 			rec.StatusCode = 499
 			rec.Error = "断点手动中止请求"
 			rec.RuleAction = "breakpoint"
 			rec.RuleName = bpReqRule.Name
 			rec.DurationMs = time.Since(started).Milliseconds()
 			m.flows.Save(rec)
-			return nil, fmt.Errorf("aborted by request breakpoint")
+			return nil, false, fmt.Errorf("aborted by request breakpoint")
 		}
+		bodyEdited := false
 		if dec.Action == "resume" {
 			if dec.Headers != nil {
 				req.Header = mapToHeader(dec.Headers)
 				rec.Modified = true
 			}
 			if dec.Body != nil {
+				if reqExceeded && req.Body != nil {
+					_ = req.Body.Close()
+				}
 				reqBodyBytes = []byte(*dec.Body)
+				reqExceeded = false
+				bodyEdited = true
 				rec.Modified = true
 			}
 			rec.RuleAction = "breakpoint"
 			rec.RuleName = bpReqRule.Name
 		}
+
+		if reqExceeded && !bodyEdited && hasReqBody {
+			// Seamless zero-truncation fallback for >4 MiB uploads when breakpoint did not replace body.
+			stitched := &multiReadCloser{
+				Reader: io.MultiReader(bytes.NewReader(reqBodyBytes), req.Body),
+				closer: req.Body,
+			}
+			reqStreamCap = newCaptureReadCloser(stitched, reqCapLimit, req.ContentLength, nil)
+			outReqBody = reqStreamCap
+			outReqLen = req.ContentLength
+		} else {
+			outReqBody = io.NopCloser(bytes.NewReader(reqBodyBytes))
+			outReqLen = int64(len(reqBodyBytes))
+			rec.ReqBody = formatBodyForStoreWithSize(reqBodyBytes, outReqLen, len(reqBodyBytes) > maxCaptureBodyBytes)
+			rec.ReqSize = outReqLen
+			rec.ReqTruncated = len(reqBodyBytes) > maxCaptureBodyBytes
+		}
+	} else if mockRule != nil {
+		if hasReqBody {
+			probe, exceeded, _ := readUpTo(req.Body, int64(reqCapLimit))
+			_ = req.Body.Close()
+			total := int64(len(probe))
+			if exceeded && req.ContentLength > total {
+				total = req.ContentLength
+			}
+			rec.ReqBody = formatBodyForStoreWithSize(probe, total, exceeded)
+			rec.ReqSize = total
+			rec.ReqTruncated = exceeded || total > int64(maxCaptureBodyBytes)
+		} else if req.Body != nil {
+			_ = req.Body.Close()
+		}
+	} else if hasReqBody {
+		// Stream request body straight to upstream with zero buffering beyond the preview cap.
+		reqStreamCap = newCaptureReadCloser(req.Body, reqCapLimit, req.ContentLength, nil)
+		outReqBody = reqStreamCap
+		outReqLen = req.ContentLength
+	} else {
+		if req.Body != nil {
+			_ = req.Body.Close()
+		}
+		outReqBody = nil
+		outReqLen = 0
 	}
 
-	// Update recorded request after rewrite/breakpoint edits.
 	rec.ReqHeaders = flattenHeaders(req.Header)
-	rec.ReqBody = formatBodyForStore(reqBodyBytes)
-	rec.ReqSize = len(reqBodyBytes)
 
-	var resp *http.Response
-	var respBodyBytes []byte
-	var respTrunc bool
+	finalizeReqCapture := func() {
+		if reqStreamCap == nil {
+			return
+		}
+		capBytes, total, trunc, _ := reqStreamCap.Snapshot()
+		rec.ReqSize = total
+		rec.ReqBody = formatBodyForStoreWithSize(capBytes, total, trunc)
+		rec.ReqTruncated = trunc || total > int64(maxCaptureBodyBytes)
+	}
 
-	// 3. Map Local Mock OR forward upstream via Mihomo.
+	// 3. Map Local Mock OR forward upstream via pooled Transport.
 	if mockRule != nil {
 		if mockRule.DelayMs > 0 {
 			time.Sleep(time.Duration(mockRule.DelayMs) * time.Millisecond)
@@ -1024,8 +1127,8 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 		for k, v := range mockRule.MockHeaders {
 			hdr.Set(k, v)
 		}
-		respBodyBytes = []byte(mockRule.MockBody)
-		resp = &http.Response{
+		respBodyBytes := []byte(mockRule.MockBody)
+		resp := &http.Response{
 			StatusCode:    status,
 			Status:        fmt.Sprintf("%d %s", status, http.StatusText(status)),
 			Proto:         "HTTP/1.1",
@@ -1037,49 +1140,193 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 		rec.Modified = true
 		rec.RuleAction = "map_local"
 		rec.RuleName = mockRule.Name
-	} else {
-		outReq := req.Clone(req.Context())
-		outReq.RequestURI = ""
-		outReq.Header = req.Header.Clone()
-		stripHopByHopHeaders(outReq.Header)
-		// Request gzip or identity so we can inspect/rewrite text bodies cleanly.
+
+		return m.finalizeBufferedResponse(req, started, rec, resp, respBodyBytes, false, rewriteRules, bpRespRule, fullURL)
+	}
+
+	outReq := req.Clone(req.Context())
+	outReq.RequestURI = ""
+	outReq.Header = req.Header.Clone()
+	stripHopByHopHeaders(outReq.Header)
+	needsRespBodyMutation := hasRespReplace || bpRespRule != nil
+	// Request gzip only when inspecting/mutating non-streaming responses and client did not already accept gzip.
+	if needsRespBodyMutation && !isStreamingRequest(req) {
 		if enc := outReq.Header.Get("Accept-Encoding"); enc != "" && !strings.Contains(strings.ToLower(enc), "gzip") {
 			outReq.Header.Set("Accept-Encoding", "gzip")
 		}
-		outReq.Body = io.NopCloser(bytes.NewReader(reqBodyBytes))
-		outReq.ContentLength = int64(len(reqBodyBytes))
-
-		tr := m.newUpstreamTransport()
-		defer tr.CloseIdleConnections()
-
-		upResp, err := tr.RoundTrip(outReq)
-		if err != nil {
-			rec.StatusCode = 502
-			rec.Error = err.Error()
-			rec.DurationMs = time.Since(started).Milliseconds()
-			m.flows.Save(rec)
-			return nil, err
-		}
-		rawRespBytes, trunc := readCapped(upResp.Body, maxProcessBodyBytes)
-		_ = upResp.Body.Close()
-
-		// Transparently decompress gzip so Web UI and Rewrite/Breakpoint see plaintext JSON/HTML.
-		if strings.EqualFold(strings.TrimSpace(upResp.Header.Get("Content-Encoding")), "gzip") && len(rawRespBytes) > 0 {
-			if gz, err := gzip.NewReader(bytes.NewReader(rawRespBytes)); err == nil {
-				if plain, err2 := io.ReadAll(io.LimitReader(gz, maxProcessBodyBytes)); err2 == nil {
-					rawRespBytes = plain
-					upResp.Header.Del("Content-Encoding")
-				}
-				_ = gz.Close()
-			}
-		}
-
-		resp = upResp
-		respBodyBytes = rawRespBytes
-		respTrunc = trunc
+	}
+	outReq.Body = outReqBody
+	outReq.ContentLength = outReqLen
+	if outReqLen >= 0 {
+		outReq.TransferEncoding = nil
 	}
 
-	// 4. Apply Rewrite rules on response.
+	tr := m.getUpstreamTransport()
+	upResp, err := tr.RoundTrip(outReq)
+	finalizeReqCapture()
+	if err != nil {
+		if reqStreamCap != nil {
+			_ = reqStreamCap.Close()
+		}
+		rec.StatusCode = 502
+		rec.Error = err.Error()
+		rec.DurationMs = time.Since(started).Milliseconds()
+		m.flows.Save(rec)
+		return nil, false, err
+	}
+
+	// Responses with no allowed body (HEAD, 1xx, 204, 304) finish immediately.
+	if !bodyAllowedForResponse(req.Method, upResp.StatusCode) {
+		_ = upResp.Body.Close()
+		m.applyRespHeaderRewrites(rec, upResp, rewriteRules)
+		stripHopByHopHeaders(upResp.Header)
+		upResp.Body = http.NoBody
+		rec.StatusCode = upResp.StatusCode
+		rec.ContentType = upResp.Header.Get("Content-Type")
+		rec.RespHeaders = flattenHeaders(upResp.Header)
+		rec.RespSize = 0
+		rec.DurationMs = time.Since(started).Milliseconds()
+		m.flows.Save(rec)
+		return upResp, false, nil
+	}
+
+	// Determine whether to stream directly without buffering the response body.
+	streamDirect := isStreamingResponse(req, upResp) ||
+		!needsRespBodyMutation ||
+		upResp.ContentLength > maxProcessBodyBytes
+
+	if streamDirect {
+		m.applyRespHeaderRewrites(rec, upResp, rewriteRules)
+		return m.wrapStreamingResponse(started, rec, upResp, upResp.Body, upResp.ContentLength), true, nil
+	}
+
+	// Body-mutating rule (ReplaceFind or response breakpoint) on non-streaming <=4 MiB candidate:
+	// probe up to maxProcessBodyBytes; if actual payload overflows 4 MiB, seamlessly stitch & stream with zero truncation.
+	rawRespBytes, respExceeded, _ := readUpTo(upResp.Body, maxProcessBodyBytes)
+	if respExceeded {
+		m.applyRespHeaderRewrites(rec, upResp, rewriteRules)
+		stitched := &multiReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(rawRespBytes), upResp.Body),
+			closer: upResp.Body,
+		}
+		return m.wrapStreamingResponse(started, rec, upResp, stitched, upResp.ContentLength), true, nil
+	}
+	_ = upResp.Body.Close()
+
+	// Transparently decompress gzip so Rewrite/Breakpoint inspect plaintext JSON/HTML,
+	// falling back to untouched gzip wire bytes if decompressed payload exceeds 4 MiB.
+	var previewOverride []byte
+	gzipOverflow := false
+	if strings.EqualFold(strings.TrimSpace(upResp.Header.Get("Content-Encoding")), "gzip") && len(rawRespBytes) > 0 {
+		if gz, err := gzip.NewReader(bytes.NewReader(rawRespBytes)); err == nil {
+			plain, gzExceeded, err2 := readUpTo(gz, maxProcessBodyBytes)
+			_ = gz.Close()
+			if err2 == nil && !gzExceeded {
+				rawRespBytes = plain
+				upResp.Header.Del("Content-Encoding")
+			} else if gzExceeded {
+				gzipOverflow = true
+				previewOverride = plain
+			}
+		}
+	}
+
+	if gzipOverflow {
+		// Preserve full lossless gzip wire bytes while keeping capped plaintext preview.
+		m.applyRespHeaderRewrites(rec, upResp, rewriteRules)
+		stripHopByHopHeaders(upResp.Header)
+		upResp.Header.Del("Transfer-Encoding")
+		upResp.Header.Set("Content-Length", strconv.Itoa(len(rawRespBytes)))
+		upResp.ContentLength = int64(len(rawRespBytes))
+		upResp.Body = io.NopCloser(bytes.NewReader(rawRespBytes))
+
+		rec.StatusCode = upResp.StatusCode
+		rec.ContentType = upResp.Header.Get("Content-Type")
+		rec.RespHeaders = flattenHeaders(upResp.Header)
+		rec.RespBody = formatBodyForStoreWithSize(previewOverride, int64(len(previewOverride)), true)
+		rec.RespSize = int64(len(rawRespBytes))
+		rec.RespTruncated = true
+		rec.DurationMs = time.Since(started).Milliseconds()
+		m.flows.Save(rec)
+		return upResp, false, nil
+	}
+
+	return m.finalizeBufferedResponse(req, started, rec, upResp, rawRespBytes, false, rewriteRules, bpRespRule, fullURL)
+}
+
+func (m *Manager) applyRespHeaderRewrites(rec *FlowRecord, resp *http.Response, rewriteRules []config.MitmRule) {
+	for _, rr := range rewriteRules {
+		if rr.DelayMs > 0 {
+			time.Sleep(time.Duration(rr.DelayMs) * time.Millisecond)
+		}
+		for k, v := range rr.SetRespHeaders {
+			if v == "" {
+				resp.Header.Del(k)
+			} else {
+				resp.Header.Set(k, v)
+			}
+			rec.Modified = true
+			rec.RuleAction = "rewrite"
+			rec.RuleName = rr.Name
+		}
+	}
+}
+
+func (m *Manager) wrapStreamingResponse(started time.Time, rec *FlowRecord, resp *http.Response, src io.ReadCloser, expectedLen int64) *http.Response {
+	stripHopByHopHeaders(resp.Header)
+	ct := resp.Header.Get("Content-Type")
+	isGzip := strings.EqualFold(strings.TrimSpace(resp.Header.Get("Content-Encoding")), "gzip")
+	capLimit := captureLimitForContentType(ct)
+
+	rec.StatusCode = resp.StatusCode
+	rec.ContentType = ct
+	rec.RespHeaders = flattenHeaders(resp.Header)
+	if expectedLen >= 0 {
+		rec.RespSize = expectedLen
+	}
+	// Publish live metadata immediately so long-lived SSE / large downloads appear right away.
+	m.flows.Save(rec)
+
+	baseRec := *rec
+	baseRec.ReqHeaders = cloneMap(rec.ReqHeaders)
+	baseRec.RespHeaders = cloneMap(rec.RespHeaders)
+
+	resp.Body = newCaptureReadCloser(src, capLimit, expectedLen, func(captured []byte, total int64, truncated bool) {
+		finalRec := baseRec
+		finalRec.ReqHeaders = cloneMap(baseRec.ReqHeaders)
+		finalRec.RespHeaders = cloneMap(baseRec.RespHeaders)
+		finalRec.RespSize = total
+		finalRec.DurationMs = time.Since(started).Milliseconds()
+
+		preview := captured
+		previewTrunc := truncated || total > int64(maxCaptureBodyBytes)
+		if isGzip && len(captured) > 0 {
+			if plain, ok := tryGunzipPrefix(captured, maxCaptureBodyBytes); ok {
+				preview = plain
+				if len(plain) >= maxCaptureBodyBytes {
+					previewTrunc = true
+				}
+			}
+		}
+		finalRec.RespBody = formatBodyForStoreWithSize(preview, total, previewTrunc)
+		finalRec.RespTruncated = previewTrunc
+		m.flows.Save(&finalRec)
+	})
+	return resp
+}
+
+func (m *Manager) finalizeBufferedResponse(
+	req *http.Request,
+	started time.Time,
+	rec *FlowRecord,
+	resp *http.Response,
+	respBodyBytes []byte,
+	respTrunc bool,
+	rewriteRules []config.MitmRule,
+	bpRespRule *config.MitmRule,
+	fullURL string,
+) (*http.Response, bool, error) {
+	// 4. Apply Rewrite rules on response headers & body.
 	for _, rr := range rewriteRules {
 		if rr.DelayMs > 0 {
 			time.Sleep(time.Duration(rr.DelayMs) * time.Millisecond)
@@ -1108,7 +1355,7 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 	// 5. Response-phase Breakpoint.
 	if bpRespRule != nil {
 		dec := m.bps.Wait(PendingBreakpoint{
-			FlowID:     id,
+			FlowID:     rec.ID,
 			RuleName:   bpRespRule.Name,
 			Phase:      "response",
 			Method:     req.Method,
@@ -1124,7 +1371,7 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 			rec.RuleName = bpRespRule.Name
 			rec.DurationMs = time.Since(started).Milliseconds()
 			m.flows.Save(rec)
-			return nil, fmt.Errorf("aborted by response breakpoint")
+			return nil, false, fmt.Errorf("aborted by response breakpoint")
 		}
 		if dec.Action == "resume" {
 			if dec.StatusCode > 0 {
@@ -1154,37 +1401,13 @@ func (m *Manager) executeHTTPTransaction(req *http.Request, scheme, remoteAddr s
 	rec.StatusCode = resp.StatusCode
 	rec.ContentType = resp.Header.Get("Content-Type")
 	rec.RespHeaders = flattenHeaders(resp.Header)
-	rec.RespBody = formatBodyForStore(respBodyBytes)
-	rec.RespSize = len(respBodyBytes)
+	rec.RespSize = int64(len(respBodyBytes))
 	rec.RespTruncated = respTrunc || len(respBodyBytes) > maxCaptureBodyBytes
+	rec.RespBody = formatBodyForStoreWithSize(respBodyBytes, rec.RespSize, rec.RespTruncated)
 	rec.DurationMs = time.Since(started).Milliseconds()
 	m.flows.Save(rec)
 
-	return resp, nil
-}
-
-func readCapped(r io.Reader, limit int64) ([]byte, bool) {
-	if r == nil {
-		return nil, false
-	}
-	data, _ := io.ReadAll(io.LimitReader(r, limit+1))
-	if int64(len(data)) > limit {
-		return data[:limit], true
-	}
-	return data, false
-}
-
-func formatBodyForStore(b []byte) string {
-	if len(b) == 0 {
-		return ""
-	}
-	if len(b) > maxCaptureBodyBytes {
-		b = b[:maxCaptureBodyBytes]
-	}
-	if !utf8.Valid(b) {
-		return fmt.Sprintf("<binary payload: %d bytes>", len(b))
-	}
-	return string(b)
+	return resp, false, nil
 }
 
 func mapToHeader(m map[string]string) http.Header {
