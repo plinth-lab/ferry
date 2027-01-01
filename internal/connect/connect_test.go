@@ -362,3 +362,68 @@ func TestManyToManyGroupsAndChatMessages(t *testing.T) {
 		}
 	}
 }
+
+
+func TestQuickPanelPinboardsAndIngest(t *testing.T) {
+	dir := t.TempDir()
+	store, err := config.OpenStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mgr, err := NewManager(store, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Create pinboard
+	pb, err := mgr.CreatePinboard("命令行", "orange")
+	if err != nil || pb.Name != "命令行" || pb.Color != "orange" {
+		t.Fatalf("CreatePinboard failed: %+v, err=%v", pb, err)
+	}
+
+	// Ingest text & link & image
+	c1, err := mgr.IngestQuickClip(IngestQuickClipReq{
+		Text:      "https://github.com/plinth-lab/ferry",
+		SourceApp: "Google Chrome",
+	})
+	if err != nil || c1.Kind != "link" {
+		t.Fatalf("expected link kind, got %+v err=%v", c1, err)
+	}
+
+	// Minimal 1x1 PNG base64
+	pngB64 := "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+	cImg, err := mgr.IngestQuickClip(IngestQuickClipReq{
+		Kind:        "image",
+		ImageBase64: pngB64,
+		Width:       1,
+		Height:      1,
+		SourceApp:   "Google Chrome",
+	})
+	if err != nil || cImg.ImageID == "" {
+		t.Fatalf("Ingest image failed: %+v err=%v", cImg, err)
+	}
+
+	// Pin link to pinboard & edit title
+	pinned, err := mgr.PinQuickClip(c1.ID, pb.ID)
+	if err != nil || pinned.PinboardID != pb.ID {
+		t.Fatalf("PinQuickClip failed: %+v err=%v", pinned, err)
+	}
+	title := "Ferry Repo"
+	upd, err := mgr.UpdateQuickClip(pinned.ID, &title, nil)
+	if err != nil || upd.Title != "Ferry Repo" {
+		t.Fatalf("UpdateQuickClip failed: %+v err=%v", upd, err)
+	}
+
+	snap := mgr.QuickPanelState()
+	if len(snap.Boards) != 1 || len(snap.History) != 2 || len(snap.Pinned) != 1 || len(snap.SourceApps) != 1 {
+		t.Fatalf("unexpected snapshot: boards=%d hist=%d pinned=%d apps=%d", len(snap.Boards), len(snap.History), len(snap.Pinned), len(snap.SourceApps))
+	}
+
+	// Delete board cleans up pinned items
+	if err := mgr.DeletePinboard(pb.ID); err != nil {
+		t.Fatalf("DeletePinboard: %v", err)
+	}
+	if len(mgr.QuickPanelState().Pinned) != 0 {
+		t.Fatalf("expected pinned items cleaned on board delete")
+	}
+}

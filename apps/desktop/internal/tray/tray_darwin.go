@@ -23,6 +23,16 @@ var (
 	activeCB  Callbacks
 )
 
+//export ferryTrayOnToggleQuickPanel
+func ferryTrayOnToggleQuickPanel() {
+	cbMu.RLock()
+	fn := activeCB.OnToggleQuickPanel
+	cbMu.RUnlock()
+	if fn != nil {
+		go fn()
+	}
+}
+
 //export ferryTrayOnShow
 func ferryTrayOnShow() {
 	cbMu.RLock()

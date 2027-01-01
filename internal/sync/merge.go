@@ -47,8 +47,10 @@ func CaptureSnapshot(st *config.Store) ConfigSnapshot {
 		profs = append(profs, sp)
 	}
 
+	pinboards, pinnedItems := loadPinboardsFromStore(st)
+
 	return ConfigSnapshot{
-		SchemaVersion:     1,
+		SchemaVersion:     2,
 		DeviceID:          cfg.Sync.DeviceID,
 		DeviceName:        cfg.Sync.DeviceName,
 		UpdatedAt:         time.Now().Unix(),
@@ -64,6 +66,8 @@ func CaptureSnapshot(st *config.Store) ConfigSnapshot {
 		CustomRoutes:      append([]config.RouteRule(nil), cfg.CustomRoutes...),
 		CustomGroups:      append([]config.CustomGroup(nil), cfg.CustomGroups...),
 		ServiceRoutes:     cloneMap(cfg.ServiceRoutes),
+		Pinboards:         pinboards,
+		PinnedItems:       pinnedItems,
 		Tombstones:        map[string]int64{},
 	}
 }
@@ -271,6 +275,9 @@ func ThreeWayMerge(base *ConfigSnapshot, local, remote ConfigSnapshot) ConfigSna
 		}
 	}
 
+	// 6. Merge Paste-style Pinboards & Pinned snippet cards (3-way with tombstones)
+	out.Pinboards, out.PinnedItems = mergePinboards3Way(base, local, remote, tombstones, addTomb, now)
+
 	out.Tombstones = tombstones
 	return out
 }
@@ -375,19 +382,35 @@ func ComputeDiffPreview(sourceID, sourceName string, local, remote ConfigSnapsho
 		}
 	}
 
+	rBoardIDs := map[string]bool{}
+	for _, b := range remote.Pinboards {
+		rBoardIDs[b.ID] = true
+	}
+	localOnlyPinboards := 0
+	for _, lb := range local.Pinboards {
+		if !rBoardIDs[lb.ID] {
+			localOnlyPinboards++
+		}
+	}
+
 	return PullPreview{
-		SourceID:        sourceID,
-		SourceName:      sourceName,
-		RemoteProfiles:  len(remote.Profiles),
-		RemoteRules:     len(remote.CustomRoutes),
-		RemoteGroups:    len(remote.CustomGroups),
-		RemoteServices:  len(remote.ServiceRoutes),
-		LocalProfiles:   len(local.Profiles),
-		LocalRules:      len(local.CustomRoutes),
-		LocalGroups:     len(local.CustomGroups),
-		LocalOnlyProfs:  localOnlyProfs,
-		LocalOnlyRules:  localOnlyRules,
-		LocalOnlyGroups: localOnlyGroups,
+		SourceID:           sourceID,
+		SourceName:         sourceName,
+		RemoteProfiles:     len(remote.Profiles),
+		RemoteRules:        len(remote.CustomRoutes),
+		RemoteGroups:       len(remote.CustomGroups),
+		RemoteServices:     len(remote.ServiceRoutes),
+		LocalProfiles:      len(local.Profiles),
+		LocalRules:         len(local.CustomRoutes),
+		LocalGroups:        len(local.CustomGroups),
+		LocalOnlyProfs:     localOnlyProfs,
+		LocalOnlyRules:     localOnlyRules,
+		LocalOnlyGroups:    localOnlyGroups,
+		RemotePinboards:    len(remote.Pinboards),
+		RemotePinned:       len(remote.PinnedItems),
+		LocalPinboards:     len(local.Pinboards),
+		LocalPinned:        len(local.PinnedItems),
+		LocalOnlyPinboards: localOnlyPinboards,
 	}
 }
 
@@ -471,6 +494,7 @@ func ApplySnapshot(st *config.Store, snap ConfigSnapshot, strategy string) error
 
 	writeProfiles := strategy == "overwrite" || strategy == "merge" || strategy == "profiles_only"
 	writeRules := strategy == "overwrite" || strategy == "merge" || strategy == "rules_only"
+	writePinboards := strategy == "overwrite" || strategy == "merge" || strategy == "pinboards_only"
 
 	var incomingMetas []config.ProfileMeta
 	incomingEnabled := map[string]bool{}
@@ -664,7 +688,15 @@ func ApplySnapshot(st *config.Store, snap ConfigSnapshot, strategy string) error
 		}
 		return nil
 	})
-	return err
+	if err != nil {
+		return err
+	}
+	if writePinboards {
+		if perr := applyPinboardsToStore(st, snap.Pinboards, snap.PinnedItems, strategy == "overwrite"); perr != nil {
+			return perr
+		}
+	}
+	return nil
 }
 
 func cloneMap(in map[string]string) map[string]string {

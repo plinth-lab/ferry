@@ -25,8 +25,9 @@ type Reloader interface {
 type Manager struct {
 	mu       sync.Mutex
 	store    *config.Store
-	reloader Reloader
-	platform string
+	reloader  Reloader
+	onApplied func()
+	platform  string
 	sources  []RemoteSource
 }
 
@@ -38,6 +39,19 @@ func NewManager(store *config.Store, reloader Reloader, platform string) *Manage
 		store:    store,
 		reloader: reloader,
 		platform: platform,
+	}
+}
+
+// SetOnApplied registers a callback triggered after remote sync or restore mutates local data (e.g., to reload Connect Pinboards).
+func (m *Manager) SetOnApplied(fn func()) {
+	m.mu.Lock()
+	m.onApplied = fn
+	m.mu.Unlock()
+}
+
+func (m *Manager) notifyAppliedLocked() {
+	if m.onApplied != nil {
+		m.onApplied()
 	}
 }
 
@@ -234,6 +248,9 @@ func (m *Manager) syncUnifiedLocked(ctx context.Context, p Provider, cfg config.
 	}
 
 	summary := fmt.Sprintf("%d 订阅 · %d 规则 · %d 自定义组", len(merged.Profiles), len(merged.CustomRoutes), len(merged.CustomGroups))
+	if len(merged.Pinboards) > 0 || len(merged.PinnedItems) > 0 {
+		summary += fmt.Sprintf(" · %d 片段组(%d条)", len(merged.Pinboards), len(merged.PinnedItems))
+	}
 	ev := SyncEvent{
 		Rev:        nextRev,
 		Timestamp:  time.Now().Unix(),
@@ -243,6 +260,8 @@ func (m *Manager) syncUnifiedLocked(ctx context.Context, p Provider, cfg config.
 		Profiles:   len(merged.Profiles),
 		Rules:      len(merged.CustomRoutes),
 		Groups:     len(merged.CustomGroups),
+		Pinboards:  len(merged.Pinboards),
+		Pinned:     len(merged.PinnedItems),
 	}
 	events := append([]SyncEvent{ev}, manifest.Events...)
 	if len(events) > 25 {
@@ -256,6 +275,8 @@ func (m *Manager) syncUnifiedLocked(ctx context.Context, p Provider, cfg config.
 		Profiles:    len(merged.Profiles),
 		Rules:       len(merged.CustomRoutes),
 		Groups:      len(merged.CustomGroups),
+		Pinboards:   len(merged.Pinboards),
+		Pinned:      len(merged.PinnedItems),
 		Events:      events,
 	}
 	manBytes, _ := json.MarshalIndent(manifest, "", "  ")
@@ -268,8 +289,11 @@ func (m *Manager) syncUnifiedLocked(ctx context.Context, p Provider, cfg config.
 	m.saveBaseSnapshot(merged)
 	m.recordSuccess(nextRev)
 
-	if appliedRemote && m.reloader != nil {
-		_ = m.reloader.Reload()
+	if appliedRemote {
+		m.notifyAppliedLocked()
+		if m.reloader != nil {
+			_ = m.reloader.Reload()
+		}
 	}
 	return fmt.Sprintf("统一模式已同步至 v%d（%s）", nextRev, summary), nil
 }
@@ -297,6 +321,8 @@ func (m *Manager) uploadDeviceSnapshot(ctx context.Context, p Provider, cfg conf
 		Profiles:   len(snap.Profiles),
 		Rules:      len(snap.CustomRoutes),
 		Groups:     len(snap.CustomGroups),
+		Pinboards:  len(snap.Pinboards),
+		Pinned:     len(snap.PinnedItems),
 		Summary:    summary,
 	}
 	metaBytes, _ := json.MarshalIndent(meta, "", "  ")
@@ -438,6 +464,7 @@ func (m *Manager) PullApply(ctx context.Context, sourceID, strategy string) (str
 	if sourceID == "shared" {
 		m.saveBaseSnapshot(CaptureSnapshot(m.store))
 	}
+	m.notifyAppliedLocked()
 	if m.reloader != nil {
 		_ = m.reloader.Reload()
 	}
@@ -445,7 +472,8 @@ func (m *Manager) PullApply(ctx context.Context, sourceID, strategy string) (str
 		"merge":         "智能合并",
 		"overwrite":     "完全覆盖",
 		"profiles_only": "仅拉取订阅",
-		"rules_only":    "仅拉取规则与组",
+		"rules_only":     "仅拉取规则与组",
+		"pinboards_only": "仅拉取固定片段组",
 	}[strategy]
 	if label == "" {
 		label = "智能合并"
@@ -469,6 +497,7 @@ func (m *Manager) RestoreBackup(fileName string) error {
 	if err := ApplySnapshot(m.store, snap, "overwrite"); err != nil {
 		return err
 	}
+	m.notifyAppliedLocked()
 	if m.reloader != nil {
 		_ = m.reloader.Reload()
 	}

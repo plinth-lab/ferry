@@ -70,6 +70,8 @@ interface RemoteSource {
   profiles: number
   rules: number
   groups: number
+  pinboards?: number
+  pinned?: number
   summary: string
   events?: SyncEvent[]
 }
@@ -87,6 +89,11 @@ interface PullPreview {
   local_only_profs: number
   local_only_rules: number
   local_only_groups: number
+  remote_pinboards?: number
+  remote_pinned?: number
+  local_pinboards?: number
+  local_pinned?: number
+  local_only_pinboards?: number
 }
 
 interface BackupInfo {
@@ -224,7 +231,7 @@ async function openPullPreview(sourceId: string) {
   }
 }
 
-async function applyPull(strategy: 'merge' | 'overwrite' | 'profiles_only' | 'rules_only') {
+async function applyPull(strategy: 'merge' | 'overwrite' | 'profiles_only' | 'rules_only' | 'pinboards_only') {
   if (!preview.value) return
   busy.value = true
   try {
@@ -426,7 +433,7 @@ onActivated(loadStatus)
                     <NTag v-if="src.is_self" size="tiny" type="success" :bordered="false">本机</NTag>
                   </div>
                   <div class="src-meta">
-                    {{ src.profiles }} 订阅 · {{ src.rules }} 规则 · {{ src.groups }} 自定义组 · 更新于 {{ fmtTime(src.updated_at) }}
+                    {{ src.profiles }} 订阅 · {{ src.rules }} 规则 · {{ src.groups }} 自定义组<template v-if="src.pinboards"> · {{ src.pinboards }} 片段组 ({{ src.pinned || 0 }})</template> · 更新于 {{ fmtTime(src.updated_at) }}
                   </div>
                   <div v-if="src.summary" class="src-summary">{{ src.summary }}</div>
                 </div>
@@ -485,8 +492,8 @@ onActivated(loadStatus)
     <NModal v-model:show="previewOpen" preset="card" :title="`从「${preview?.source_name || ''}」拉取配置`" style="width: 480px; max-width: 92vw">
       <div v-if="preview" class="preview-body">
         <div class="preview-stats">
-          <div>远端快照：<b>{{ preview.remote_profiles }}</b> 份订阅 · <b>{{ preview.remote_rules }}</b> 条规则 · <b>{{ preview.remote_groups }}</b> 个自定义组 · <b>{{ preview.remote_services }}</b> 项服务分流</div>
-          <div>本机当前：<b>{{ preview.local_profiles }}</b> 份订阅 · <b>{{ preview.local_rules }}</b> 条规则 · <b>{{ preview.local_groups }}</b> 个自定义组</div>
+          <div>远端快照：<b>{{ preview.remote_profiles }}</b> 份订阅 · <b>{{ preview.remote_rules }}</b> 条规则 · <b>{{ preview.remote_groups }}</b> 个自定义组 · <b>{{ preview.remote_pinboards || 0 }}</b> 片段组 ({{ preview.remote_pinned || 0 }}条)</div>
+          <div>本机当前：<b>{{ preview.local_profiles }}</b> 份订阅 · <b>{{ preview.local_rules }}</b> 条规则 · <b>{{ preview.local_groups }}</b> 个自定义组 · <b>{{ preview.local_pinboards || 0 }}</b> 片段组 ({{ preview.local_pinned || 0 }}条)</div>
         </div>
         <NAlert
           v-if="preview.local_only_profs > 0 || preview.local_only_rules > 0 || preview.local_only_groups > 0"
@@ -503,6 +510,7 @@ onActivated(loadStatus)
           <div class="pull-row2">
             <NButton secondary style="flex:1" :loading="busy" @click="applyPull('profiles_only')">仅拉取订阅</NButton>
             <NButton secondary style="flex:1" :loading="busy" @click="applyPull('rules_only')">仅拉取规则与组</NButton>
+            <NButton secondary style="flex:1" :loading="busy" @click="applyPull('pinboards_only')">仅拉取片段组</NButton>
           </div>
           <NButton type="error" ghost block :loading="busy" @click="applyPull('overwrite')">
             完全覆盖本机

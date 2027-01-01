@@ -5,6 +5,7 @@
 #import "tray_darwin.h"
 
 extern void ferryTrayOnShow(void);
+extern void ferryTrayOnToggleQuickPanel(void);
 extern void ferryTrayOnToggleSysProxy(void);
 extern void ferryTrayOnOpenWeb(void);
 extern void ferryTrayOnQuit(void);
@@ -12,6 +13,7 @@ extern void ferryTrayOnVisibility(int visible);
 
 @interface FerryTrayDelegate : NSObject
 - (void)onShow:(id)sender;
+- (void)onToggleQuickPanel:(id)sender;
 - (void)onToggleSysProxy:(id)sender;
 - (void)onOpenWeb:(id)sender;
 - (void)onQuit:(id)sender;
@@ -22,6 +24,7 @@ extern void ferryTrayOnVisibility(int visible);
 
 @implementation FerryTrayDelegate
 - (void)onShow:(id)sender { ferryTrayOnShow(); }
+- (void)onToggleQuickPanel:(id)sender { ferryTrayOnToggleQuickPanel(); }
 - (void)onToggleSysProxy:(id)sender { ferryTrayOnToggleSysProxy(); }
 - (void)onOpenWeb:(id)sender { ferryTrayOnOpenWeb(); }
 - (void)onQuit:(id)sender { ferryTrayOnQuit(); }
@@ -93,6 +96,11 @@ void ferryTraySetup(const void *iconBytes, int iconLen) {
         itemShow.target = gDelegate;
         [menu addItem:itemShow];
         [itemShow release];
+
+        NSMenuItem *itemQuick = [[NSMenuItem alloc] initWithTitle:@"快捷剪贴板浮窗 (⇧⌘V / ⌥⌘V)" action:@selector(onToggleQuickPanel:) keyEquivalent:@""];
+        itemQuick.target = gDelegate;
+        [menu addItem:itemQuick];
+        [itemQuick release];
 
         NSMenuItem *itemSys = [[NSMenuItem alloc] initWithTitle:@"切换系统代理" action:@selector(onToggleSysProxy:) keyEquivalent:@""];
         itemSys.target = gDelegate;

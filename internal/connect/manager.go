@@ -174,6 +174,9 @@ type Manager struct {
 	clipboard      []ClipboardItem
 	files          []TransferFile
 	messages       []ChatMessage
+	pinboards      []Pinboard
+	quickHistory   []QuickClipItem
+	quickPinned    []QuickClipItem
 	pending        []PendingTransfer
 	offers         map[string]*TransferOffer
 	ignoredPeers   map[string]int64
@@ -295,6 +298,7 @@ func (m *Manager) loadState() {
 	if m.ensureDefaultGroupLocked() {
 		changed = true
 	}
+	m.loadQuickStateLocked()
 	if changed {
 		m.saveStateLocked()
 	}
@@ -887,6 +891,7 @@ func (m *Manager) PushClipboardToGroup(groupID, content, fromID, fromName string
 	if len(m.clipboard) > maxClipboardItems {
 		m.clipboard = m.clipboard[:maxClipboardItems]
 	}
+	m.recordRemoteClipboardIntoQuickLocked(item)
 	chatMsg := m.appendMessageLocked(ChatMessage{
 		ID:         "msg-" + item.ID,
 		GroupID:    groupID,

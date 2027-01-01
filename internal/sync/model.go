@@ -15,6 +15,34 @@ type SyncProfilePayload struct {
 	Selected  map[string]string `json:"selected,omitempty"`
 }
 
+// SyncPinboard is a portable Paste-style colored fixed snippet group for cloud sync.
+type SyncPinboard struct {
+	ID            string `json:"id"`
+	Name          string `json:"name"`
+	Color         string `json:"color"`
+	Order         int    `json:"order"`
+	SharedGroupID string `json:"shared_group_id,omitempty"`
+	CreatedAt     int64  `json:"created_at"`
+}
+
+// SyncPinnedItem is a portable fixed card inside a Pinboard (live transient history is never uploaded).
+type SyncPinnedItem struct {
+	ID          string `json:"id"`
+	Kind        string `json:"kind"` // "text" | "link" | "image" | "file"
+	Title       string `json:"title,omitempty"`
+	Text        string `json:"text,omitempty"`
+	CharCount   int    `json:"char_count,omitempty"`
+	ImageID     string `json:"image_id,omitempty"`
+	ImageBase64 string `json:"image_base64,omitempty"` // embedded for small pinned images (<= 1.5 MiB)
+	Width       int    `json:"width,omitempty"`
+	Height      int    `json:"height,omitempty"`
+	FileName    string `json:"file_name,omitempty"`
+	FileSize    int64  `json:"file_size,omitempty"`
+	PinboardID  string `json:"pinboard_id"`
+	ContentHash string `json:"content_hash,omitempty"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
 // ConfigSnapshot represents ONLY the syncable Config Spec layer (device-local ports/TUN/capture lists excluded).
 type ConfigSnapshot struct {
 	SchemaVersion     int                  `json:"schema_version"`
@@ -33,6 +61,8 @@ type ConfigSnapshot struct {
 	CustomRoutes      []config.RouteRule   `json:"custom_routes"`
 	CustomGroups      []config.CustomGroup `json:"custom_groups"`
 	ServiceRoutes     map[string]string    `json:"service_routes,omitempty"`
+	Pinboards         []SyncPinboard       `json:"pinboards,omitempty"`
+	PinnedItems       []SyncPinnedItem     `json:"pinned_items,omitempty"`
 	Tombstones        map[string]int64     `json:"tombstones,omitempty"` // key: "profile:<id>" | "rule:<id>" | "group:<id>" -> deleted_at unix
 }
 
@@ -46,6 +76,8 @@ type SyncEvent struct {
 	Profiles   int    `json:"profiles"`
 	Rules      int    `json:"rules"`
 	Groups     int    `json:"groups"`
+	Pinboards  int    `json:"pinboards,omitempty"`
+	Pinned     int    `json:"pinned,omitempty"`
 }
 
 // SharedManifest is stored as shared/manifest.json for the Unified pool.
@@ -57,6 +89,8 @@ type SharedManifest struct {
 	Profiles     int         `json:"profiles"`
 	Rules        int         `json:"rules"`
 	Groups       int         `json:"groups"`
+	Pinboards    int         `json:"pinboards,omitempty"`
+	Pinned       int         `json:"pinned,omitempty"`
 	Events       []SyncEvent `json:"events"`
 }
 
@@ -71,6 +105,8 @@ type DeviceMeta struct {
 	Profiles   int    `json:"profiles"`
 	Rules      int    `json:"rules"`
 	Groups     int    `json:"groups"`
+	Pinboards  int    `json:"pinboards,omitempty"`
+	Pinned     int    `json:"pinned,omitempty"`
 	Summary    string `json:"summary"`
 }
 
@@ -87,6 +123,8 @@ type RemoteSource struct {
 	Profiles   int         `json:"profiles"`
 	Rules      int         `json:"rules"`
 	Groups     int         `json:"groups"`
+	Pinboards  int         `json:"pinboards,omitempty"`
+	Pinned     int         `json:"pinned,omitempty"`
 	Summary    string      `json:"summary"`
 	Events     []SyncEvent `json:"events,omitempty"`
 }
@@ -104,7 +142,12 @@ type PullPreview struct {
 	LocalGroups     int    `json:"local_groups"`
 	LocalOnlyProfs  int    `json:"local_only_profs"`
 	LocalOnlyRules  int    `json:"local_only_rules"`
-	LocalOnlyGroups int    `json:"local_only_groups"`
+	LocalOnlyGroups    int    `json:"local_only_groups"`
+	RemotePinboards    int    `json:"remote_pinboards"`
+	RemotePinned       int    `json:"remote_pinned"`
+	LocalPinboards     int    `json:"local_pinboards"`
+	LocalPinned        int    `json:"local_pinned"`
+	LocalOnlyPinboards int    `json:"local_only_pinboards"`
 }
 
 // BackupInfo describes an automatic pre-sync local safety backup.

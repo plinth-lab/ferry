@@ -315,3 +315,78 @@ func TestS3ProviderSigV4(t *testing.T) {
 		t.Fatalf("S3 List: %v err=%v", list, err)
 	}
 }
+
+
+func TestPinboardsThreeWayCloudSync(t *testing.T) {
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	storeA, err := config.OpenStore(dirA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	storeB, err := config.OpenStore(dirB)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Device A creates Pinboard "命令行" + 1 snippet
+	if err := applyPinboardsToStore(storeA,
+		[]SyncPinboard{{ID: "pb-cmd", Name: "命令行", Color: "orange", Order: 0, CreatedAt: 1000}},
+		[]SyncPinnedItem{{ID: "qpin-1", Kind: "text", Title: "SSH Prod", Text: "ssh root@10.0.0.1", PinboardID: "pb-cmd", ContentHash: "h1", CreatedAt: 1001}},
+		true,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	snapA1 := CaptureSnapshot(storeA)
+	if len(snapA1.Pinboards) != 1 || len(snapA1.PinnedItems) != 1 {
+		t.Fatalf("expected 1 board + 1 item captured on A, got %d/%d", len(snapA1.Pinboards), len(snapA1.PinnedItems))
+	}
+
+	// Device B merges A's snapshot
+	if err := ApplySnapshot(storeB, snapA1, "merge"); err != nil {
+		t.Fatalf("ApplySnapshot merge on B: %v", err)
+	}
+	snapB1 := CaptureSnapshot(storeB)
+	if len(snapB1.Pinboards) != 1 || len(snapB1.PinnedItems) != 1 {
+		t.Fatalf("expected B to receive A's pinboard, got %d/%d", len(snapB1.Pinboards), len(snapB1.PinnedItems))
+	}
+
+	// Both devices diverge from base: A adds pb-ai, B adds qpin-2 to pb-cmd
+	base := snapB1
+	if err := applyPinboardsToStore(storeA,
+		[]SyncPinboard{{ID: "pb-ai", Name: "AI规则", Color: "red", Order: 1, CreatedAt: 2000}},
+		[]SyncPinnedItem{{ID: "qpin-ai1", Kind: "text", Text: "system prompt", PinboardID: "pb-ai", ContentHash: "h3", CreatedAt: 2001}},
+		false,
+	); err != nil {
+		t.Fatal(err)
+	}
+	if err := applyPinboardsToStore(storeB,
+		nil,
+		[]SyncPinnedItem{{ID: "qpin-2", Kind: "link", Title: "Fiddler2", Text: "https:" + "//tools.local/fiddler2", PinboardID: "pb-cmd", ContentHash: "h2", CreatedAt: 2005}},
+		false,
+	); err != nil {
+		t.Fatal(err)
+	}
+
+	merged := ThreeWayMerge(&base, CaptureSnapshot(storeB), CaptureSnapshot(storeA))
+	if len(merged.Pinboards) != 2 || len(merged.PinnedItems) != 3 {
+		t.Fatalf("expected 3-way merge 2 boards + 3 items, got %d boards + %d items", len(merged.Pinboards), len(merged.PinnedItems))
+	}
+
+	// Delete pb-ai on A -> 3-way merge with base=merged must tombstone pb-ai and drop its item
+	if err := applyPinboardsToStore(storeA,
+		[]SyncPinboard{{ID: "pb-cmd", Name: "命令行", Color: "orange", Order: 0, CreatedAt: 1000}},
+		[]SyncPinnedItem{
+			{ID: "qpin-1", Kind: "text", Title: "SSH Prod", Text: "ssh root@10.0.0.1", PinboardID: "pb-cmd", ContentHash: "h1", CreatedAt: 1001},
+			{ID: "qpin-2", Kind: "link", Title: "Fiddler2", Text: "https:" + "//tools.local/fiddler2", PinboardID: "pb-cmd", ContentHash: "h2", CreatedAt: 2005},
+		},
+		true,
+	); err != nil {
+		t.Fatal(err)
+	}
+	afterDel := ThreeWayMerge(&merged, CaptureSnapshot(storeA), merged)
+	if len(afterDel.Pinboards) != 1 || len(afterDel.PinnedItems) != 2 {
+		t.Fatalf("expected pb-ai tombstoned leaving 1 board + 2 items, got %d/%d", len(afterDel.Pinboards), len(afterDel.PinnedItems))
+	}
+}

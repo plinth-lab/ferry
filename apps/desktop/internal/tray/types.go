@@ -1,7 +1,8 @@
 package tray
 
 type Callbacks struct {
-	OnShow           func()
+	OnShow             func()
+	OnToggleQuickPanel func()
 	OnToggleSysProxy func()
 	OnOpenWeb        func()
 	OnQuit           func()

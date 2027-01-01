@@ -129,6 +129,13 @@ func Init(dataDir string, sp SocketProtector) error {
 	}
 	syncMgr = cloudsync.NewManager(st, engine, "android")
 	initConnectManager(st, mitmMgr)
+	if syncMgr != nil {
+		syncMgr.SetOnApplied(func() {
+			if cm, err := requireConnectMgr(); err == nil {
+				cm.ReloadQuickState()
+			}
+		})
+	}
 	return nil
 }
 

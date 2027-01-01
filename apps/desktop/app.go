@@ -17,6 +17,7 @@ import (
 
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 
+	"ferry-desktop/internal/quickpanel"
 	"ferry-desktop/internal/tray"
 )
 
@@ -79,6 +80,9 @@ func (a *App) startup(ctx context.Context) {
 		OnShow: func() {
 			a.ShowWindow()
 		},
+		OnToggleQuickPanel: func() {
+			quickpanel.Toggle()
+		},
 		OnToggleSysProxy: func() {
 			go a.toggleSysProxyQuick()
 		},
@@ -95,6 +99,7 @@ func (a *App) startup(ctx context.Context) {
 			}
 		},
 	})
+	quickpanel.Start(defaultDaemonBase)
 }
 
 func (a *App) beforeClose(ctx context.Context) (prevent bool) {
@@ -122,6 +127,7 @@ func (a *App) SetCloseToTray(val bool) error {
 }
 
 func (a *App) shutdown(ctx context.Context) {
+	quickpanel.Stop()
 	tray.Quit()
 }
 
@@ -262,4 +268,9 @@ func (a *App) toggleSysProxyQuick() {
 	if r2, err := client.Do(req); err == nil {
 		_ = r2.Body.Close()
 	}
+}
+
+
+func (a *App) ToggleQuickPanel() {
+	quickpanel.Toggle()
 }
