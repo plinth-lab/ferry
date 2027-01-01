@@ -5,6 +5,7 @@ public struct FerryProfileMeta: Codable, Identifiable, Equatable {
     public let name: String
     public let type: String
     public let url: String?
+    public let file: String?
     public let prefix: String?
     public let updatedAt: Int64?
     public let upload: Int64?
@@ -13,13 +14,19 @@ public struct FerryProfileMeta: Codable, Identifiable, Equatable {
     public let expire: Int64?
 
     enum CodingKeys: String, CodingKey {
-        case id, name, type, url, prefix
+        case id, name, type, url, file, prefix
         case updatedAt = "updated_at"
         case upload, download, total, expire
     }
 }
 
-public struct FerrySettingsSnapshot: Codable, Equatable {
+/// Matches mobile/ferrycore StatusJSON() top-level schema exactly.
+public struct FerryStatusSnapshot: Codable, Equatable {
+    public let initialized: Bool?
+    public let coreVersion: String?
+    public let running: Bool?
+    public let runningMode: String?
+    public let lastError: String?
     public let mode: String?
     public let routingPreset: String?
     public let adblockEnabled: Bool?
@@ -28,56 +35,73 @@ public struct FerrySettingsSnapshot: Codable, Equatable {
     public let activeProfileID: String?
     public let enabledProfileIDs: [String]?
     public let profiles: [FerryProfileMeta]?
+    public let customRoutesCount: Int?
 
     enum CodingKeys: String, CodingKey {
-        case mode
+        case initialized, running, mode, profiles
+        case coreVersion = "core_version"
+        case runningMode = "running_mode"
+        case lastError = "last_error"
         case routingPreset = "routing_preset"
         case adblockEnabled = "adblock_enabled"
         case autoRegionGroups = "auto_region_groups"
         case mixedPort = "mixed_port"
         case activeProfileID = "active_profile_id"
         case enabledProfileIDs = "enabled_profile_ids"
-        case profiles
+        case customRoutesCount = "custom_routes_count"
     }
 }
 
-public struct FerryStatusSnapshot: Codable, Equatable {
-    public let coreVersion: String?
-    public let running: Bool?
-    public let runningMode: String?
-    public let lastError: String?
-    public let settings: FerrySettingsSnapshot?
+/// Matches mobile/ferrycore GroupsJSON() & core.OfflineNodeItem exactly.
+public struct ProxyNodeModel: Codable, Identifiable, Equatable {
+    public var id: String { name }
+    public let name: String
+    public let type: String?
+    public let delay: Int?
+    public let profileId: String?
+    public let profileName: String?
+    public let isPrimarySub: Bool?
 
     enum CodingKeys: String, CodingKey {
-        case coreVersion = "core_version"
-        case running
-        case runningMode = "running_mode"
-        case lastError = "last_error"
-        case settings
+        case name, type, delay
+        case profileId = "profile_id"
+        case profileName = "profile_name"
+        case isPrimarySub = "is_primary_sub"
     }
 }
 
+/// Matches mobile/ferrycore GroupsJSON() & core.OfflineGroupItem exactly.
 public struct ProxyGroupModel: Codable, Identifiable, Equatable {
     public var id: String { name }
     public let name: String
     public let type: String
     public let now: String?
-    public let all: [String]?
-}
-
-public struct GroupsPayload: Codable, Equatable {
-    public let mainGroup: String?
-    public let mainNow: String?
-    public let groups: [ProxyGroupModel]?
-    public let allNodes: [String]?
-    public let delays: [String: Int]?
+    public let resolvedNow: String?
+    public let selectable: Bool?
+    public let isMain: Bool?
+    public let nodes: [ProxyNodeModel]?
 
     enum CodingKeys: String, CodingKey {
-        case mainGroup = "main_group"
-        case mainNow = "main_now"
+        case name, type, now, selectable, nodes
+        case resolvedNow = "resolved_now"
+        case isMain = "is_main"
+    }
+}
+
+/// Matches mobile/ferrycore GroupsJSON() & core.OfflinePreviewResult exactly.
+public struct GroupsPayload: Codable, Equatable {
+    public let defaultGroup: String?
+    public let mainNow: String?
+    public let mainResolved: String?
+    public let groups: [ProxyGroupModel]?
+    public let allNodes: [ProxyNodeModel]?
+
+    enum CodingKeys: String, CodingKey {
         case groups
+        case defaultGroup = "default_group"
+        case mainNow = "main_now"
+        case mainResolved = "main_resolved"
         case allNodes = "all_nodes"
-        case delays
     }
 }
 
@@ -117,18 +141,21 @@ public struct ConnectStatusSnapshot: Codable, Equatable {
     }
 }
 
+/// Matches internal/connect NearbyPeer JSON exactly (`id`, `name`, `platform`, `ip`, `port`).
 public struct NearbyPeerModel: Codable, Identifiable, Equatable {
-    public var id: String { "\(ip):\(port)" }
-    public let deviceId: String?
-    public let deviceName: String?
+    public var id: String { peerId ?? "\(ip):\(port)" }
+    public let peerId: String?
+    public let name: String?
     public let platform: String?
     public let ip: String
     public let port: Int
+    public let visibility: String?
+    public let lastSeen: Int64?
 
     enum CodingKeys: String, CodingKey {
-        case ip, port, platform
-        case deviceId = "device_id"
-        case deviceName = "device_name"
+        case name, platform, ip, port, visibility
+        case peerId = "id"
+        case lastSeen = "last_seen"
     }
 }
 

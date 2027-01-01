@@ -353,15 +353,19 @@ fun SettingsScreen(
                     ) {
                         val cs = state.clipboardSync
                         val modeDesc = when {
-                            !cs.enabled -> "复制即同步电脑与设备，自动去重防回环"
-                            cs.activeMode == ClipboardSyncMode.SHIZUKU_REALTIME -> "运行中 · Shizuku 后台实时监听（双向）"
-                            cs.activeMode == ClipboardSyncMode.SHIZUKU_POLL -> "运行中 · Shizuku 亮屏后台同步（双向）"
+                            !cs.enabled -> "复制即同步电脑与设备（局域网明文 HTTP，仅建议可信私网开启）"
+                            cs.activeMode == ClipboardSyncMode.SHIZUKU_REALTIME -> "运行中 · Shizuku 后台实时监听（局域网 HTTP 双向）"
+                            cs.activeMode == ClipboardSyncMode.SHIZUKU_POLL -> "运行中 · Shizuku 亮屏后台同步（局域网 HTTP 双向）"
                             else -> "已降级 · 仅切回 Ferry 前台同步（授权 Shizuku 解锁后台）"
                         }
-                        val previewSuffix = if (cs.enabled && cs.lastPreview.isNotBlank()) {
-                            val arrow = if (cs.lastDirection == "up") "↑" else "↓"
-                            "\n最近 $arrow ${cs.lastPreview}"
-                        } else ""
+                        val previewSuffix = when {
+                            cs.enabled && cs.lastError.isNotBlank() -> "\n异常：${cs.lastError}"
+                            cs.enabled && cs.lastPreview.isNotBlank() -> {
+                                val arrow = if (cs.lastDirection == "up") "↑" else "↓"
+                                "\n最近 $arrow ${cs.lastPreview}"
+                            }
+                            else -> ""
+                        }
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(12.dp),

@@ -56,6 +56,20 @@ struct SettingsToolsView: View {
                     LabeledContent("隧道状态", value: store.vpnStatusLabel)
                     LabeledContent("App Group", value: AppGroupStorage.appGroupID)
                     LabeledContent("Extension 内存保护", value: "32 MiB 软上限 (iOS NE 安全线)")
+                    Button {
+                        Task {
+                            if store.localProxyRunning {
+                                await store.stopLocalProxyExplicit()
+                            } else {
+                                await store.startLocalProxyExplicit()
+                            }
+                        }
+                    } label: {
+                        Label(
+                            store.localProxyRunning ? "停止本机回环代理模式" : "手动启用本机回环代理（无 VPN 兜底）",
+                            systemImage: store.localProxyRunning ? "stop.circle" : "play.circle"
+                        )
+                    }
                 }
             }
             .navigationTitle("设置与工具")

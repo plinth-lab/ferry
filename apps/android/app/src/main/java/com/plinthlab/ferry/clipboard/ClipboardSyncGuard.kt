@@ -109,6 +109,21 @@ class ClipboardSyncGuard(
     }
 
     /**
+     * Roll back an armed remote-apply suppression entry if writing to Android's clipboard failed,
+     * so retries and subsequent user copies are not mistakenly suppressed.
+     */
+    fun revertRemoteApply(hash: String) = synchronized(lock) {
+        if (hash.isBlank()) return@synchronized
+        suppressedLocalHashes.remove(hash)
+        if (lastRemoteHash == hash) {
+            lastRemoteHash = ""
+        }
+        if (lastLocalHash == hash) {
+            lastLocalHash = ""
+        }
+    }
+
+    /**
      * Mark an internal clipboard write (such as FerryTextExpandService paste+restore or explicit UI copy
      * that shouldn't bounce back) so the subsequent OS clip callback is suppressed.
      */

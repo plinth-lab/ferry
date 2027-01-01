@@ -28,6 +28,28 @@ func SetMemoryLimitMB(limitMB int32) {
 	}
 }
 
+// ReloadSettings refreshes settings.json from the shared App Group container (for iOS Extension <-> App sync)
+// and reloads the embedded Mihomo kernel if it is currently active.
+func ReloadSettings() error {
+	mu.Lock()
+	defer mu.Unlock()
+
+	if store == nil {
+		return errors.New("ferrycore not initialized")
+	}
+	if err := store.ReloadFromDisk(); err != nil {
+		return err
+	}
+	if engine != nil && runningMode != "" && runningMode != "desktop_mitm" && runningMode != "desktop_proxy" {
+		if err := engine.Reload(); err != nil {
+			lastError = err.Error()
+			return err
+		}
+		lastError = ""
+	}
+	return nil
+}
+
 // StartLocalProxy starts the embedded Mihomo kernel in loopback HTTP/SOCKS5 mixed-port mode
 // without attaching a TUN fd. Useful for iOS Simulator previews and NEProxySettings fallback.
 // Returns the active local mixed_port.
@@ -38,6 +60,7 @@ func StartLocalProxy() (int32, error) {
 	if engine == nil || store == nil {
 		return 0, errors.New("ferrycore not initialized")
 	}
+	_ = store.ReloadFromDisk()
 	if mitmMgr != nil {
 		mitmMgr.Stop()
 	}

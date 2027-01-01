@@ -4,7 +4,7 @@ import NetworkExtension
 import Ferrycore
 
 /// iOS NetworkExtension PacketTunnelProvider hosting the embedded Ferrycore (Mihomo) kernel.
-/// Enforces a 32 MiB Go memory limit to remain safely inside Apple's 50 MiB extension ceiling.
+/// Enforces a 32 MiB Go memory limit AFTER Init to remain safely inside Apple's 50 MiB extension ceiling.
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let bridge = FerryCoreBridge.shared
 
@@ -21,6 +21,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
         do {
             try bridge.ensureInitialized(memoryLimitMB: 32)
+            try bridge.reloadSettings()
         } catch {
             defaults.set(error.localizedDescription, forKey: AppGroupStorage.keyLastTunnelError)
             completionHandler(error)
@@ -60,7 +61,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                 }
             }
 
-            // Fallback (e.g. Simulator or restricted utun FD): start loopback Mihomo + NEProxySettings
+            // Fallback (P1-18): if utun FD cannot be resolved, start loopback Mihomo and configure
+            // ONLY NEProxySettings WITHOUT default IPv4 route or fake DNS so non-HTTP IP traffic is never blackholed.
             do {
                 let port = try self.bridge.startLocalProxy()
                 let proxySettings = self.buildTunnelNetworkSettings(enableProxyFallback: true, proxyPort: Int(port))
@@ -70,7 +72,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                         completionHandler(proxyErr)
                     } else {
                         defaults.set("", forKey: AppGroupStorage.keyLastTunnelError)
-                        defaults.set("local_proxy", forKey: AppGroupStorage.keyLastTunnelMode)
+                        defaults.set("proxy_fallback", forKey: AppGroupStorage.keyLastTunnelMode)
                         completionHandler(nil)
                     }
                 }
@@ -90,7 +92,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func handleAppMessage(_ messageData: Data, completionHandler: ((Data?) -> Void)?) {
         guard let req = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any],
               let action = req["action"] as? String else {
-            completionHandler?(nil)
+            completionHandler?(encodeReply(ok: false, error: "无效的 IPC 请求"))
             return
         }
 
@@ -98,33 +100,83 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         case "status":
             let raw = FerrycoreStatusJSON()
             completionHandler?(raw.data(using: .utf8))
+        case "groups":
+            let raw = FerrycoreGroupsJSON()
+            completionHandler?(raw.data(using: .utf8))
+        case "reload":
+            do {
+                try bridge.reloadSettings()
+                completionHandler?(encodeReply(ok: true, error: nil))
+            } catch {
+                completionHandler?(encodeReply(ok: false, error: error.localizedDescription))
+            }
         case "select_node":
             let group = req["group"] as? String ?? "__ALL__"
             let node = req["node"] as? String ?? ""
-            var resp: [String: Any] = ["ok": true]
             do {
+                try bridge.reloadSettings()
                 try bridge.selectNode(group: group, node: node)
+                completionHandler?(encodeReply(ok: true, error: nil))
             } catch {
-                resp = ["ok": false, "error": error.localizedDescription]
+                completionHandler?(encodeReply(ok: false, error: error.localizedDescription))
             }
-            completionHandler?(try? JSONSerialization.data(withJSONObject: resp))
         case "set_mode":
             let mode = req["mode"] as? String ?? "rule"
-            var resp: [String: Any] = ["ok": true]
             do {
                 try bridge.setMode(mode)
+                completionHandler?(encodeReply(ok: true, error: nil))
             } catch {
-                resp = ["ok": false, "error": error.localizedDescription]
+                completionHandler?(encodeReply(ok: false, error: error.localizedDescription))
             }
-            completionHandler?(try? JSONSerialization.data(withJSONObject: resp))
+        case "set_preset":
+            let preset = req["preset"] as? String ?? "cn_bypass"
+            do {
+                try bridge.setRoutingPreset(preset)
+                completionHandler?(encodeReply(ok: true, error: nil))
+            } catch {
+                completionHandler?(encodeReply(ok: false, error: error.localizedDescription))
+            }
+        case "set_adblock":
+            let enabled = req["enabled"] as? Bool ?? false
+            do {
+                try bridge.setAdBlock(enabled)
+                completionHandler?(encodeReply(ok: true, error: nil))
+            } catch {
+                completionHandler?(encodeReply(ok: false, error: error.localizedDescription))
+            }
         default:
-            completionHandler?(nil)
+            completionHandler?(encodeReply(ok: false, error: "未知 IPC 指令: \(action)"))
         }
+    }
+
+    private func encodeReply(ok: Bool, error: String?) -> Data? {
+        var obj: [String: Any] = ["ok": ok]
+        if let error, !error.isEmpty {
+            obj["error"] = error
+        }
+        return try? JSONSerialization.data(withJSONObject: obj)
     }
 
     private func buildTunnelNetworkSettings(enableProxyFallback: Bool, proxyPort: Int) -> NEPacketTunnelNetworkSettings {
         let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "172.19.0.2")
         settings.mtu = 9000
+
+        if enableProxyFallback && proxyPort > 0 {
+            // Proxy-only mode: do NOT capture default IPv4 route or hijack DNS to a dead utun interface (P1-18).
+            let ipv4 = NEIPv4Settings(addresses: ["172.19.0.1"], subnetMasks: ["255.255.255.252"])
+            ipv4.includedRoutes = []
+            settings.ipv4Settings = ipv4
+
+            let proxy = NEProxySettings()
+            proxy.httpEnabled = true
+            proxy.httpServer = NEProxyServer(address: "127.0.0.1", port: proxyPort)
+            proxy.httpsEnabled = true
+            proxy.httpsServer = NEProxyServer(address: "127.0.0.1", port: proxyPort)
+            proxy.excludeSimpleHostnames = true
+            proxy.matchDomains = [""]
+            settings.proxySettings = proxy
+            return settings
+        }
 
         let ipv4 = NEIPv4Settings(addresses: ["172.19.0.1"], subnetMasks: ["255.255.255.252"])
         ipv4.includedRoutes = [NEIPv4Route.default()]
@@ -139,17 +191,6 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         let dns = NEDNSSettings(servers: ["198.18.0.2", "223.5.5.5", "8.8.8.8"])
         dns.matchDomains = [""]
         settings.dnsSettings = dns
-
-        if enableProxyFallback && proxyPort > 0 {
-            let proxy = NEProxySettings()
-            proxy.httpEnabled = true
-            proxy.httpServer = NEProxyServer(address: "127.0.0.1", port: proxyPort)
-            proxy.httpsEnabled = true
-            proxy.httpsServer = NEProxyServer(address: "127.0.0.1", port: proxyPort)
-            proxy.excludeSimpleHostnames = true
-            proxy.matchDomains = [""]
-            settings.proxySettings = proxy
-        }
         return settings
     }
 

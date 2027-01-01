@@ -232,7 +232,7 @@ struct ConnectView: View {
                             Image(systemName: peer.platform == "darwin" ? "laptopcomputer" : "iphone")
                                 .foregroundStyle(Color.accentColor)
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(peer.deviceName ?? peer.ip)
+                                Text((peer.name?.isEmpty == false ? peer.name : nil) ?? peer.ip)
                                     .font(.body.weight(.medium))
                                 Text("\(peer.ip):\(peer.port)")
                                     .font(.caption.monospaced())

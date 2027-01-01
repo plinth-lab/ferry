@@ -108,4 +108,55 @@ class ClipboardSyncGuardTest {
         val fresh = guard.shouldUploadLocal("brand-new-copy", nowMs = 32_500L)
         assertTrue(fresh is ClipboardSyncGuard.Decision.Accept)
     }
+
+    @Test
+    fun desktopHostCopyAcceptedOnAndroidAndDoesNotEchoBack() {
+        val guard = ClipboardSyncGuard(suppressWindowMs = 5_000L)
+        // Remote SSE localDeviceIds MUST NOT contain "host" (desktop Mac publishes fromDeviceId="host")
+        val remoteLocalIds = setOf("dev-android-01", "and-9f8e7d6c", "vivo V2057A")
+
+        // 1. Desktop Mac copies text -> arrives via SSE with fromDeviceId="host" -> MUST accept!
+        val apply = guard.shouldApplyRemote(
+            rawText = "copied-on-mac-123",
+            fromDeviceId = "host",
+            localDeviceIds = remoteLocalIds,
+            nowMs = 40_000L,
+        )
+        assertTrue(apply is ClipboardSyncGuard.Decision.Accept)
+
+        // 2. Android writes it to system clipboard -> OS fires immediate callback -> MUST NOT echo back!
+        val echo = guard.shouldUploadLocal("copied-on-mac-123", nowMs = 40_080L)
+        assertEquals(ClipboardSyncGuard.Decision.Skip("remote_or_internal_echo"), echo)
+
+        // 3. Same Android device's own pushed item echoed back with desktopAssignedId -> MUST skip as self_origin!
+        val selfSse = guard.shouldApplyRemote(
+            rawText = "from-phone-to-mac",
+            fromDeviceId = "dev-android-01",
+            localDeviceIds = remoteLocalIds,
+            nowMs = 41_000L,
+        )
+        assertEquals(ClipboardSyncGuard.Decision.Skip("self_origin"), selfSse)
+    }
+
+    @Test
+    fun revertRemoteApplyAllowsRetryAfterWriteFailure() {
+        val guard = ClipboardSyncGuard(suppressWindowMs = 5_000L)
+        val first = guard.shouldApplyRemote(
+            rawText = "retry-me",
+            fromDeviceId = "host",
+            localDeviceIds = setOf("dev-android-01"),
+            nowMs = 50_000L,
+        )
+        assertTrue(first is ClipboardSyncGuard.Decision.Accept)
+        guard.revertRemoteApply((first as ClipboardSyncGuard.Decision.Accept).hash)
+
+        // Retry immediately after failed clipboard write must be accepted again
+        val retry = guard.shouldApplyRemote(
+            rawText = "retry-me",
+            fromDeviceId = "host",
+            localDeviceIds = setOf("dev-android-01"),
+            nowMs = 50_200L,
+        )
+        assertTrue(retry is ClipboardSyncGuard.Decision.Accept)
+    }
 }

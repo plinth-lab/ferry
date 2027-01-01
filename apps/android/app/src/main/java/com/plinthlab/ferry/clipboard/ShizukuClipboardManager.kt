@@ -20,6 +20,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import rikka.shizuku.Shizuku
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 enum class ShizukuState {
     NOT_INSTALLED,
@@ -207,18 +211,15 @@ class ShizukuClipboardManager(
 
         val shizukuReady = detectShizukuState() == ShizukuState.AUTHORIZED
         var written = false
+        var writeErr: String? = null
         if (shizukuReady) {
             written = runCatching { ShizukuClipboardBridge.writePrimaryClip(decision.text, "Ferry") }
                 .getOrDefault(false)
         }
         if (!written) {
-            mainHandler.post {
-                runCatching {
-                    val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    cm?.setPrimaryClip(ClipData.newPlainText("Ferry", decision.text))
-                }
-            }
-            written = true
+            val (ok, errMsg) = writeClipboardViaSystemSync(decision.text)
+            written = ok
+            writeErr = errMsg
         }
         if (written) {
             _status.update {
@@ -228,6 +229,11 @@ class ShizukuClipboardManager(
                     lastSyncAt = System.currentTimeMillis(),
                     lastError = "",
                 )
+            }
+        } else {
+            guard.revertRemoteApply(decision.hash)
+            _status.update {
+                it.copy(lastError = writeErr ?: "写入系统剪贴板失败（后台未授权 Shizuku）")
             }
         }
         return written
@@ -388,6 +394,39 @@ class ShizukuClipboardManager(
                 it.copy(lastError = err.message ?: "推送剪贴板失败")
             }
         }
+    }
+
+    private fun writeClipboardViaSystemSync(text: String): Pair<Boolean, String?> {
+        fun doWrite(): Pair<Boolean, String?> {
+            return runCatching {
+                val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    ?: return false to "系统剪贴板服务不可用"
+                cm.setPrimaryClip(ClipData.newPlainText("Ferry", text))
+                true to null
+            }.getOrElse { e ->
+                false to (e.message ?: "系统拒绝写入剪贴板")
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            return doWrite()
+        }
+        val latch = CountDownLatch(1)
+        val okRef = AtomicBoolean(false)
+        val errRef = AtomicReference<String?>(null)
+        val posted = mainHandler.post {
+            val (ok, err) = doWrite()
+            okRef.set(ok)
+            errRef.set(err)
+            latch.countDown()
+        }
+        if (!posted) {
+            return false to "主线程消息队列不可用"
+        }
+        val finished = runCatching { latch.await(1_500L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!finished) {
+            return false to "写入剪贴板超时"
+        }
+        return okRef.get() to errRef.get()
     }
 
     private fun readSystemClipboardSnapshot(): ClipSnapshot? {

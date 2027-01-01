@@ -46,14 +46,25 @@ public final class FerryCoreBridge {
     public func ensureInitialized(memoryLimitMB: Int32 = 64) throws {
         lock.lock()
         defer { lock.unlock() }
-        if initialized { return }
-        FerrycoreSetMemoryLimitMB(memoryLimitMB)
+        if initialized {
+            FerrycoreSetMemoryLimitMB(memoryLimitMB)
+            return
+        }
         let dir = AppGroupStorage.coreDataDirectory().path
         var err: NSError?
         guard FerrycoreInit(dir, nil, &err) else {
             throw FerryCoreError.bridge(err?.localizedDescription ?? "FerrycoreInit 失败")
         }
+        // Apply caller memory ceiling AFTER Init so Init's default never overrides Extension's 32 MiB cap (P1-19).
+        FerrycoreSetMemoryLimitMB(memoryLimitMB)
         initialized = true
+    }
+
+    public func reloadSettings() throws {
+        var err: NSError?
+        guard FerrycoreReloadSettings(&err) else {
+            throw FerryCoreError.bridge(err?.localizedDescription ?? "ReloadSettings 失败")
+        }
     }
 
     public func setConnectEventListener(_ handler: ((String) -> Void)?) {

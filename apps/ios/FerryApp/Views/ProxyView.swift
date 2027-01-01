@@ -13,7 +13,7 @@ struct ProxyView: View {
         if let hit = groups.first(where: { $0.name == selectedGroup }) {
             return hit
         }
-        if let main = store.groupsPayload?.mainGroup,
+        if let main = store.groupsPayload?.defaultGroup,
            let hit = groups.first(where: { $0.name == main }) {
             return hit
         }
@@ -37,7 +37,7 @@ struct ProxyView: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(store.vpnStatusLabel)
                                 .font(.headline)
-                            Text(store.groupsPayload?.mainNow ?? (store.profiles.isEmpty ? "请先导入订阅配置" : "就绪"))
+                            Text(store.groupsPayload?.mainResolved ?? store.groupsPayload?.mainNow ?? (store.profiles.isEmpty ? "请先导入订阅配置" : "就绪"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
@@ -58,6 +58,11 @@ struct ProxyView: View {
                         .disabled(store.busy)
                     }
                     .padding(.vertical, 4)
+                    if let err = store.lastErrorMessage, !err.isEmpty {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                 }
 
                 // Mode & Routing Controls
@@ -130,19 +135,27 @@ struct ProxyView: View {
                         }
 
                         if let grp = activeGroup {
-                            let nodes = grp.all ?? []
-                            ForEach(nodes, id: \.self) { node in
+                            let nodes = grp.nodes ?? []
+                            ForEach(nodes) { node in
+                                let ms = store.delays[node.name] ?? node.delay
                                 Button {
-                                    Task { await store.selectNode(group: grp.name, node: node) }
+                                    Task { await store.selectNode(group: grp.name, node: node.name) }
                                 } label: {
                                     HStack {
-                                        Image(systemName: grp.now == node ? "checkmark.circle.fill" : "circle")
-                                            .foregroundStyle(grp.now == node ? Color.accentColor : Color.secondary.opacity(0.4))
-                                        Text(node)
-                                            .foregroundStyle(.primary)
-                                            .lineLimit(1)
+                                        Image(systemName: grp.now == node.name ? "checkmark.circle.fill" : "circle")
+                                            .foregroundStyle(grp.now == node.name ? Color.accentColor : Color.secondary.opacity(0.4))
+                                        VStack(alignment: .leading, spacing: 1) {
+                                            Text(node.name)
+                                                .foregroundStyle(.primary)
+                                                .lineLimit(1)
+                                            if let nType = node.type, !nType.isEmpty {
+                                                Text(nType)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                        }
                                         Spacer()
-                                        if let ms = store.delays[node] {
+                                        if let ms, ms != 0 {
                                             Text(ms > 0 ? "\(ms) ms" : "超时")
                                                 .font(.caption.monospacedDigit())
                                                 .foregroundStyle(delayColor(ms))

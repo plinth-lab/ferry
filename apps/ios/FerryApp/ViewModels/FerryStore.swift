@@ -14,6 +14,7 @@ final class FerryStore: ObservableObject {
     @Published var busy = false
     @Published var testingGroup: String? = nil
     @Published var toastMessage: String? = nil
+    @Published var lastErrorMessage: String? = nil
 
     // Proxy & subscriptions
     @Published var status: FerryStatusSnapshot? = nil
@@ -44,33 +45,38 @@ final class FerryStore: ObservableObject {
     }
 
     var activeMode: String {
-        status?.settings?.mode ?? "rule"
+        status?.mode ?? "rule"
     }
 
     var activePreset: String {
-        status?.settings?.routingPreset ?? "cn_bypass"
+        status?.routingPreset ?? "cn_bypass"
     }
 
     var adblockEnabled: Bool {
-        status?.settings?.adblockEnabled ?? false
+        status?.adblockEnabled ?? false
     }
 
     var profiles: [FerryProfileMeta] {
-        status?.settings?.profiles ?? []
+        status?.profiles ?? []
     }
 
     var enabledProfileIDs: Set<String> {
-        Set(status?.settings?.enabledProfileIDs ?? [])
+        Set(status?.enabledProfileIDs ?? [])
     }
 
     var vpnStatusLabel: String {
         if localProxyRunning {
-            return "本地回环运行中 (:\(localProxyPort))"
+            return "本地回环代理运行中 (127.0.0.1:\(localProxyPort))"
         }
         switch vpnStatus {
-        case .connected: return "VPN 隧道已连接"
-        case .connecting: return "正在建立隧道..."
-        case .reasserting: return "正在重连隧道..."
+        case .connected:
+            let extMode = AppGroupStorage.sharedDefaults.string(forKey: AppGroupStorage.keyLastTunnelMode) ?? ""
+            if extMode == "proxy_fallback" {
+                return "VPN 扩展运行中（HTTP 代理模式）"
+            }
+            return "VPN 隧道已连接"
+        case .connecting: return "正在建立 VPN 隧道..."
+        case .reasserting: return "正在重连 VPN 隧道..."
         case .disconnecting: return "正在断开..."
         case .invalid: return "未配置 VPN 描述文件"
         default: return "未连接"
@@ -94,6 +100,7 @@ final class FerryStore: ObservableObject {
             await loadTunnelManager()
             await refreshAll()
         } catch {
+            lastErrorMessage = error.localizedDescription
             showToast("内核初始化失败：\(error.localizedDescription)")
         }
     }
@@ -102,7 +109,7 @@ final class FerryStore: ObservableObject {
         toastMessage = text
         toastClearTask?.cancel()
         toastClearTask = Task {
-            try? await Task.sleep(nanoseconds: 2_600_000_000)
+            try? await Task.sleep(nanoseconds: 2_800_000_000)
             if !Task.isCancelled {
                 toastMessage = nil
             }
@@ -111,42 +118,110 @@ final class FerryStore: ObservableObject {
 
     func refreshAll() async {
         guard initialized else { return }
-        async let st = Task.detached { try? FerryCoreBridge.shared.fetchStatus() }.value
-        async let gr = Task.detached { try? FerryCoreBridge.shared.fetchGroups() }.value
-        async let cs = Task.detached { try? FerryCoreBridge.shared.fetchConnectStatus() }.value
-        async let qs = Task.detached { try? FerryCoreBridge.shared.fetchQuickState() }.value
-        async let sync = Task.detached { try? FerryCoreBridge.shared.fetchCloudSyncStatus() }.value
-        async let mitm = Task.detached { FerryCoreBridge.shared.fetchLocalMitmStatus() }.value
+        var decodeErrs: [String] = []
 
-        status = await st
-        if let g = await gr {
-            groupsPayload = g
-            if let d = g.delays {
-                for (k, v) in d { delays[k] = v }
+        // When VPN Extension is live, prefer its authoritative runtime status/groups via IPC (P1-19).
+        var liveStatus: FerryStatusSnapshot? = nil
+        var liveGroups: GroupsPayload? = nil
+        if vpnStatus == .connected {
+            if let raw = try? await sendRawProviderMessage(["action": "status"]),
+               let decoded = try? JSONDecoder().decode(FerryStatusSnapshot.self, from: raw) {
+                liveStatus = decoded
+            }
+            if let raw = try? await sendRawProviderMessage(["action": "groups"]),
+               let decoded = try? JSONDecoder().decode(GroupsPayload.self, from: raw) {
+                liveGroups = decoded
             }
         }
-        connectStatus = await cs
-        quickState = await qs
-        cloudSyncStatus = await sync
-        mitmStatus = await mitm
+
+        if let liveStatus {
+            status = liveStatus
+        } else {
+            do {
+                status = try await Task.detached { try FerryCoreBridge.shared.fetchStatus() }.value
+            } catch {
+                decodeErrs.append("状态解码失败: \(error.localizedDescription)")
+            }
+        }
+
+        if let liveGroups {
+            groupsPayload = liveGroups
+            absorbGroupDelays(liveGroups)
+        } else {
+            do {
+                let g = try await Task.detached { try FerryCoreBridge.shared.fetchGroups() }.value
+                groupsPayload = g
+                absorbGroupDelays(g)
+            } catch {
+                decodeErrs.append("节点组解码失败: \(error.localizedDescription)")
+            }
+        }
+
+        do {
+            connectStatus = try await Task.detached { try FerryCoreBridge.shared.fetchConnectStatus() }.value
+        } catch {
+            decodeErrs.append("互联状态解码失败: \(error.localizedDescription)")
+        }
+
+        do {
+            quickState = try await Task.detached { try FerryCoreBridge.shared.fetchQuickState() }.value
+        } catch {
+            decodeErrs.append("收藏板解码失败: \(error.localizedDescription)")
+        }
+
+        do {
+            cloudSyncStatus = try await Task.detached { try FerryCoreBridge.shared.fetchCloudSyncStatus() }.value
+        } catch {
+            decodeErrs.append("云同步解码失败: \(error.localizedDescription)")
+        }
+
+        mitmStatus = await Task.detached { FerryCoreBridge.shared.fetchLocalMitmStatus() }.value
         await refreshMessages()
+
+        if !decodeErrs.isEmpty {
+            let summary = decodeErrs.joined(separator: "；")
+            lastErrorMessage = summary
+            showToast(summary)
+        } else {
+            lastErrorMessage = status?.lastError?.isEmpty == false ? status?.lastError : nil
+        }
+    }
+
+    private func absorbGroupDelays(_ payload: GroupsPayload) {
+        for n in payload.allNodes ?? [] {
+            if let d = n.delay, d > 0 {
+                delays[n.name] = d
+            }
+        }
+        for g in payload.groups ?? [] {
+            for n in g.nodes ?? [] {
+                if let d = n.delay, d > 0 {
+                    delays[n.name] = d
+                }
+            }
+        }
     }
 
     func refreshConnectAndMessages() async {
         guard initialized else { return }
-        connectStatus = await Task.detached { try? FerryCoreBridge.shared.fetchConnectStatus() }.value
-        quickState = await Task.detached { try? FerryCoreBridge.shared.fetchQuickState() }.value
+        if let cs = try? await Task.detached(operation: { try FerryCoreBridge.shared.fetchConnectStatus() }).value {
+            connectStatus = cs
+        }
+        if let qs = try? await Task.detached(operation: { try FerryCoreBridge.shared.fetchQuickState() }).value {
+            quickState = qs
+        }
         await refreshMessages()
     }
 
     func refreshMessages() async {
         guard initialized else { return }
         let gid = activeChatGroupId
-        let list = await Task.detached { (try? FerryCoreBridge.shared.fetchMessages(groupId: gid)) ?? [] }.value
-        messages = list
+        if let list = try? await Task.detached(operation: { try FerryCoreBridge.shared.fetchMessages(groupId: gid) }).value {
+            messages = list
+        }
     }
 
-    // MARK: - VPN / Tunnel Lifecycle
+    // MARK: - VPN / Tunnel Lifecycle & Extension IPC
 
     private func loadTunnelManager() async {
         if vpnObserver == nil {
@@ -158,6 +233,9 @@ final class FerryStore: ObservableObject {
                 guard let self, let conn = note.object as? NEVPNConnection else { return }
                 Task { @MainActor in
                     self.vpnStatus = conn.status
+                    if conn.status == .connected || conn.status == .disconnected {
+                        await self.refreshAll()
+                    }
                 }
             }
         }
@@ -176,15 +254,7 @@ final class FerryStore: ObservableObject {
         defer { busy = false }
 
         if localProxyRunning {
-            do {
-                try await Task.detached { try FerryCoreBridge.shared.stopVPN() }.value
-                localProxyRunning = false
-                localProxyPort = 0
-                showToast("已停止本地代理")
-                await refreshAll()
-            } catch {
-                showToast(error.localizedDescription)
-            }
+            await stopLocalProxyExplicit()
             return
         }
 
@@ -195,29 +265,47 @@ final class FerryStore: ObservableObject {
         }
 
         #if targetEnvironment(simulator)
-        await startLocalProxyFallback(reason: "iOS 模拟器不支持 NetworkExtension TUN，已自动启用本地回环代理")
+        await startLocalProxyExplicit(prefix: "iOS 模拟器不支持 NetworkExtension TUN，已启动本地回环代理")
         #else
+        // P1-18: On real iOS devices, NEVER silently switch to an unprotected local proxy on VPN failure.
         do {
             let mgr = try await ensureTunnelProfile()
             AppGroupStorage.sharedDefaults.set("standalone", forKey: AppGroupStorage.keyTunnelMode)
             try mgr.connection.startVPNTunnel(options: ["mode": "standalone" as NSString])
             vpnStatus = mgr.connection.status
+            lastErrorMessage = nil
             showToast("正在拉起 Ferry VPN 隧道")
         } catch {
-            await startLocalProxyFallback(reason: "VPN 隧道启动受限（\(error.localizedDescription)），已降级为本地回环代理")
+            lastErrorMessage = "VPN 启动失败：\(error.localizedDescription)（可在设置页手动启用本地回环代理）"
+            showToast(lastErrorMessage ?? error.localizedDescription)
         }
         #endif
     }
 
-    private func startLocalProxyFallback(reason: String) async {
+    func startLocalProxyExplicit(prefix: String = "已手动启动本机回环代理") async {
+        guard initialized else { return }
         do {
             let port = try await Task.detached { try FerryCoreBridge.shared.startLocalProxy() }.value
             localProxyPort = port
             localProxyRunning = true
-            showToast("\(reason) (:\(port))")
+            lastErrorMessage = nil
+            showToast("\(prefix) (127.0.0.1:\(port))")
             await refreshAll()
         } catch {
-            showToast("启动失败：\(error.localizedDescription)")
+            lastErrorMessage = "启动本地代理失败：\(error.localizedDescription)"
+            showToast(lastErrorMessage ?? error.localizedDescription)
+        }
+    }
+
+    func stopLocalProxyExplicit() async {
+        do {
+            try await Task.detached { try FerryCoreBridge.shared.stopVPN() }.value
+            localProxyRunning = false
+            localProxyPort = 0
+            showToast("已停止本地代理")
+            await refreshAll()
+        } catch {
+            showToast(error.localizedDescription)
         }
     }
 
@@ -243,18 +331,46 @@ final class FerryStore: ObservableObject {
         return mgr
     }
 
-    // MARK: - Proxy Operations
+    private func sendRawProviderMessage(_ payload: [String: Any]) async throws -> Data {
+        guard let session = tunnelManager?.connection as? NETunnelProviderSession else {
+            throw FerryCoreError.bridge("VPN 会话未就绪")
+        }
+        let data = try JSONSerialization.data(withJSONObject: payload)
+        return try await withCheckedThrowingContinuation { cont in
+            do {
+                try session.sendProviderMessage(data) { reply in
+                    if let reply {
+                        cont.resume(returning: reply)
+                    } else {
+                        cont.resume(throwing: FerryCoreError.bridge("VPN 扩展未返回应答"))
+                    }
+                }
+            } catch {
+                cont.resume(throwing: error)
+            }
+        }
+    }
+
+    private func sendExtensionCommand(_ payload: [String: Any]) async throws {
+        guard vpnStatus == .connected else { return }
+        let raw = try await sendRawProviderMessage(payload)
+        if let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any],
+           let ok = obj["ok"] as? Bool, !ok {
+            let msg = (obj["error"] as? String) ?? "VPN 扩展同步配置失败"
+            throw FerryCoreError.bridge(msg)
+        }
+    }
+
+    // MARK: - Proxy Operations (Single-Writer App + Verified Extension IPC)
 
     func selectNode(group: String, node: String) async {
         do {
             try await Task.detached { try FerryCoreBridge.shared.selectNode(group: group, node: node) }.value
-            if vpnStatus == .connected, let session = tunnelManager?.connection as? NETunnelProviderSession {
-                let msg = try? JSONSerialization.data(withJSONObject: ["action": "select_node", "group": group, "node": node])
-                if let msg { try? session.sendProviderMessage(msg) { _ in } }
-            }
+            try await sendExtensionCommand(["action": "select_node", "group": group, "node": node])
             await refreshAll()
             showToast("已切换至 \(node)")
         } catch {
+            lastErrorMessage = error.localizedDescription
             showToast(error.localizedDescription)
         }
     }
@@ -274,12 +390,10 @@ final class FerryStore: ObservableObject {
     func setMode(_ mode: String) async {
         do {
             try await Task.detached { try FerryCoreBridge.shared.setMode(mode) }.value
-            if vpnStatus == .connected, let session = tunnelManager?.connection as? NETunnelProviderSession {
-                let msg = try? JSONSerialization.data(withJSONObject: ["action": "set_mode", "mode": mode])
-                if let msg { try? session.sendProviderMessage(msg) { _ in } }
-            }
+            try await sendExtensionCommand(["action": "set_mode", "mode": mode])
             await refreshAll()
         } catch {
+            lastErrorMessage = error.localizedDescription
             showToast(error.localizedDescription)
         }
     }
@@ -287,9 +401,11 @@ final class FerryStore: ObservableObject {
     func setRoutingPreset(_ preset: String) async {
         do {
             try await Task.detached { try FerryCoreBridge.shared.setRoutingPreset(preset) }.value
+            try await sendExtensionCommand(["action": "set_preset", "preset": preset])
             await refreshAll()
             showToast("分流策略已更新")
         } catch {
+            lastErrorMessage = error.localizedDescription
             showToast(error.localizedDescription)
         }
     }
@@ -297,8 +413,10 @@ final class FerryStore: ObservableObject {
     func setAdBlock(_ enabled: Bool) async {
         do {
             try await Task.detached { try FerryCoreBridge.shared.setAdBlock(enabled) }.value
+            try await sendExtensionCommand(["action": "set_adblock", "enabled": enabled])
             await refreshAll()
         } catch {
+            lastErrorMessage = error.localizedDescription
             showToast(error.localizedDescription)
         }
     }
@@ -308,6 +426,7 @@ final class FerryStore: ObservableObject {
         defer { busy = false }
         do {
             try await Task.detached { try FerryCoreBridge.shared.addRemoteSubscription(name: name, url: url) }.value
+            try await sendExtensionCommand(["action": "reload"])
             await refreshAll()
             showToast("订阅已导入")
             return true
@@ -322,6 +441,7 @@ final class FerryStore: ObservableObject {
         defer { busy = false }
         do {
             try await Task.detached { try FerryCoreBridge.shared.importProfileYAML(name: name, yaml: yaml) }.value
+            try await sendExtensionCommand(["action": "reload"])
             await refreshAll()
             showToast("配置已导入")
             return true
@@ -334,6 +454,7 @@ final class FerryStore: ObservableObject {
     func toggleProfile(id: String, enabled: Bool) async {
         do {
             try await Task.detached { try FerryCoreBridge.shared.toggleProfile(id: id, enabled: enabled) }.value
+            try await sendExtensionCommand(["action": "reload"])
             await refreshAll()
         } catch {
             showToast(error.localizedDescription)
@@ -345,6 +466,7 @@ final class FerryStore: ObservableObject {
         defer { busy = false }
         do {
             try await Task.detached { try FerryCoreBridge.shared.updateRemoteProfile(id: id) }.value
+            try await sendExtensionCommand(["action": "reload"])
             await refreshAll()
             showToast("订阅已刷新")
         } catch {
@@ -355,6 +477,7 @@ final class FerryStore: ObservableObject {
     func deleteProfile(id: String) async {
         do {
             try await Task.detached { try FerryCoreBridge.shared.deleteProfile(id: id) }.value
+            try await sendExtensionCommand(["action": "reload"])
             await refreshAll()
             showToast("订阅已删除")
         } catch {
@@ -500,6 +623,7 @@ final class FerryStore: ObservableObject {
         defer { busy = false }
         do {
             _ = try await Task.detached { try FerryCoreBridge.shared.triggerCloudSyncNow() }.value
+            try? await sendExtensionCommand(["action": "reload"])
             await refreshAll()
             showToast("云同步已完成")
         } catch {

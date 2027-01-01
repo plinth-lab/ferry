@@ -1442,7 +1442,7 @@ object FerryRepository {
                     shizukuClipboard?.applyRemoteClipboard(
                         text = content,
                         fromDeviceId = fromId,
-                        localDeviceIds = localDeviceIdentifiers(),
+                        localDeviceIds = localDeviceIdentifiers(isLocalEngineEvent = true),
                     )
                 }
             }
@@ -2048,9 +2048,21 @@ object FerryRepository {
         }
     }
 
-    private fun localDeviceIdentifiers(): Set<String> {
+    /**
+     * Returns identifiers representing THIS Android device for anti-echo filtering.
+     *
+     * CRITICAL (P1-14):
+     * - On local embedded Go engine events (`isLocalEngineEvent == true`), "host" is THIS Android device.
+     * - On remote desktop SSE events (`isLocalEngineEvent == false`), "host" is the DESKTOP Mac!
+     *   Including "host" there would drop every desktop-to-phone clipboard update.
+     */
+    private fun localDeviceIdentifiers(isLocalEngineEvent: Boolean): Set<String> {
         return buildSet {
-            add("host")
+            if (isLocalEngineEvent) {
+                add("host")
+            }
+            val desktopAssignedId = _state.value.desktopInfo?.deviceId?.trim().orEmpty()
+            if (desktopAssignedId.isNotEmpty()) add(desktopAssignedId)
             val fp = prefs.localFingerprint.trim()
             if (fp.isNotEmpty()) add(fp)
             val name = prefs.localDeviceName.trim()
@@ -2061,27 +2073,27 @@ object FerryRepository {
     private suspend fun pushLocalClipboardAuto(text: String): Result<Unit> = withContext(Dispatchers.IO) {
         val clean = text.trim()
         if (clean.isEmpty()) return@withContext Result.success(Unit)
-        var pushedRemote = false
-        var lastErr: Exception? = null
         if (prefs.isPaired()) {
-            try {
+            return@withContext try {
                 connectClient.pushClipboard(prefs.hostIp, prefs.hostPort, prefs.deviceToken, text)
-                pushedRemote = true
+                runCatching { refreshChatMessages() }
+                Result.success(Unit)
             } catch (e: Exception) {
-                lastErr = e
+                // Best-effort local persistence without misreporting remote delivery success (P1-15)
+                if (coreInitialized) {
+                    runCatching { Ferrycore.connectSendMessage("personal", text, true) }
+                    runCatching { refreshChatMessages() }
+                }
+                Result.failure(IllegalStateException("同步至电脑失败（已暂存本机）: ${e.message ?: "网络不可达"}", e))
             }
         }
-        if (!pushedRemote && coreInitialized) {
-            runCatching { Ferrycore.connectSendMessage("personal", text, true) }
-                .onSuccess { pushedRemote = true }
-                .onFailure { if (lastErr == null && it is Exception) lastErr = it }
+        if (coreInitialized) {
+            return@withContext runCatching {
+                Ferrycore.connectSendMessage("personal", text, true)
+                refreshChatMessages()
+            }
         }
-        if (pushedRemote) {
-            runCatching { refreshChatMessages() }
-            Result.success(Unit)
-        } else {
-            Result.failure(lastErr ?: IllegalStateException("未配对电脑或未开启剪贴板互通"))
-        }
+        Result.failure(IllegalStateException("未配对电脑或未开启剪贴板互通"))
     }
 
     fun setBgClipboardSync(enabled: Boolean) {
@@ -2261,7 +2273,7 @@ object FerryRepository {
                         shizukuClipboard?.applyRemoteClipboard(
                             text = content,
                             fromDeviceId = fromId,
-                            localDeviceIds = localDeviceIdentifiers(),
+                            localDeviceIds = localDeviceIdentifiers(isLocalEngineEvent = false),
                         )
                     }
                 }
