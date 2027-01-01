@@ -274,3 +274,7 @@ func (a *App) toggleSysProxyQuick() {
 func (a *App) ToggleQuickPanel() {
 	quickpanel.Toggle()
 }
+
+func (a *App) CopyQuickImage(imageID string) {
+	quickpanel.CopyImageByID(imageID)
+}

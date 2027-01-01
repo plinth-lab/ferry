@@ -42,11 +42,15 @@ type MessageFileBatch struct {
 type ChatMessage struct {
 	ID         string            `json:"id"`
 	GroupID    string            `json:"group_id"`
-	Kind       string            `json:"kind"` // "clipboard" | "text" | "file"
+	Kind       string            `json:"kind"` // "clipboard" | "text" | "file" | "image"
 	SenderID   string            `json:"sender_id"`
 	SenderName string            `json:"sender_name"`
 	CreatedAt  int64             `json:"created_at"` // UnixMilli
 	Text       string            `json:"text,omitempty"`
+	ImageID    string            `json:"image_id,omitempty"`
+	Width      int               `json:"width,omitempty"`
+	Height     int               `json:"height,omitempty"`
+	OCRText    string            `json:"ocr_text,omitempty"`
 	FileBatch  *MessageFileBatch `json:"file_batch,omitempty"`
 }
 

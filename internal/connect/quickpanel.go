@@ -132,6 +132,57 @@ func (m *Manager) loadQuickStateLocked() {
 	if len(m.quickHistory) > maxQuickHistoryItems {
 		m.quickHistory = m.quickHistory[:maxQuickHistoryItems]
 	}
+	m.backfillQuickImagesToPersonalLocked()
+}
+
+func (m *Manager) backfillQuickImagesToPersonalLocked() {
+	existingImg := make(map[string]bool)
+	for _, msg := range m.messages {
+		if msg.Kind == "image" && msg.ImageID != "" {
+			existingImg[msg.ImageID] = true
+		}
+	}
+	if len(existingImg) > 0 {
+		return
+	}
+	hostName := m.effectiveDeviceName(m.store.Get())
+	added := false
+	for i := len(m.quickHistory) - 1; i >= 0; i-- {
+		it := m.quickHistory[i]
+		if it.Kind != "image" || it.ImageID == "" || existingImg[it.ImageID] {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(m.quickImagesDir(), filepath.Base(it.ImageID)+".png")); err != nil {
+			continue
+		}
+		sender := hostName
+		if it.SourceDevice != "" {
+			sender = it.SourceDevice
+		}
+		m.messages = append(m.messages, ChatMessage{
+			ID:         "msg-" + it.ID,
+			GroupID:    PersonalGroupID,
+			Kind:       "image",
+			SenderID:   "host",
+			SenderName: sender,
+			CreatedAt:  it.CreatedAt,
+			ImageID:    it.ImageID,
+			Width:      it.Width,
+			Height:     it.Height,
+			OCRText:    it.OCRText,
+		})
+		existingImg[it.ImageID] = true
+		added = true
+	}
+	if added {
+		sort.Slice(m.messages, func(i, j int) bool {
+			return m.messages[i].CreatedAt > m.messages[j].CreatedAt
+		})
+		if len(m.messages) > maxChatMessages {
+			m.messages = m.messages[:maxChatMessages]
+		}
+		m.saveStateLocked()
+	}
 }
 
 func (m *Manager) saveQuickStateLocked() {
@@ -372,10 +423,53 @@ func (m *Manager) IngestQuickClip(req IngestQuickClipReq) (QuickClipItem, error)
 			if updated.OCRText == "" && strings.TrimSpace(req.OCRText) != "" {
 				updated.OCRText = truncateOCR(req.OCRText)
 			}
+			if req.SourceApp != "" || req.SourceBundleID != "" {
+				m.desktopObserverUntil = time.Now().Add(45 * time.Second)
+			}
 			m.quickHistory = append(m.quickHistory[:i], m.quickHistory[i+1:]...)
 			m.quickHistory = append([]QuickClipItem{updated}, m.quickHistory...)
+			var dupClip *ClipboardItem
+			var dupMsg *ChatMessage
+			if (updated.Kind == "text" || updated.Kind == "link") && updated.Text != "" && updated.GroupID == "" {
+				if pg := m.groups[PersonalGroupID]; pg != nil && pg.ClipboardEnabled && pg.AutoClipboard {
+					h := hashText(updated.Text)
+					if h != m.lastClipHash {
+						m.lastClipHash = h
+						senderName := m.effectiveDeviceName(m.store.Get())
+						ci := ClipboardItem{
+							ID:             "clip-" + randomHex(5),
+							GroupID:        PersonalGroupID,
+							Content:        updated.Text,
+							FromDeviceID:   "host",
+							FromDeviceName: senderName,
+							CreatedAt:      now,
+						}
+						m.clipboard = append([]ClipboardItem{ci}, m.clipboard...)
+						if len(m.clipboard) > maxClipboardItems {
+							m.clipboard = m.clipboard[:maxClipboardItems]
+						}
+						cm := m.appendMessageLocked(ChatMessage{
+							ID:         "msg-" + ci.ID,
+							GroupID:    PersonalGroupID,
+							Kind:       "clipboard",
+							SenderID:   "host",
+							SenderName: senderName,
+							CreatedAt:  now,
+							Text:       updated.Text,
+						})
+						dupClip = &ci
+						dupMsg = &cm
+					}
+				}
+			}
 			m.saveQuickStateLocked()
 			m.mu.Unlock()
+			if dupClip != nil {
+				m.publish(Event{Type: "clipboard_added", Payload: *dupClip})
+			}
+			if dupMsg != nil {
+				m.publish(Event{Type: "message_added", Payload: *dupMsg})
+			}
 			m.publish(Event{Type: "quick_updated", Payload: updated})
 			return updated, nil
 		}
@@ -421,9 +515,75 @@ func (m *Manager) IngestQuickClip(req IngestQuickClipReq) (QuickClipItem, error)
 			m.gcImageIfUnreferencedLocked(ev.ImageID)
 		}
 	}
+	var mirroredMsg *ChatMessage
+	var mirroredClip *ClipboardItem
+	if req.SourceApp != "" || req.SourceBundleID != "" {
+		m.desktopObserverUntil = time.Now().Add(45 * time.Second)
+	}
+	if item.Kind == "image" && item.ImageID != "" {
+		if pg := m.groups[PersonalGroupID]; pg == nil || pg.ClipboardEnabled || pg.AutoClipboard {
+			senderName := m.effectiveDeviceName(m.store.Get())
+			if item.SourceDevice != "" {
+				senderName = item.SourceDevice
+			}
+			cm := m.appendMessageLocked(ChatMessage{
+				ID:         "msg-" + item.ID,
+				GroupID:    PersonalGroupID,
+				Kind:       "image",
+				SenderID:   "host",
+				SenderName: senderName,
+				CreatedAt:  item.CreatedAt,
+				ImageID:    item.ImageID,
+				Width:      item.Width,
+				Height:     item.Height,
+				OCRText:    item.OCRText,
+			})
+			mirroredMsg = &cm
+		}
+		// Pre-warm compact thumbnail asynchronously so first panel open is instant
+		imgIDCopy := item.ImageID
+		go func() { _, _ = m.QuickThumbPath(imgIDCopy) }()
+	} else if (item.Kind == "text" || item.Kind == "link") && item.Text != "" && item.GroupID == "" {
+		if pg := m.groups[PersonalGroupID]; pg != nil && pg.ClipboardEnabled && pg.AutoClipboard {
+			h := hashText(item.Text)
+			if h != m.lastClipHash {
+				m.lastClipHash = h
+				senderName := m.effectiveDeviceName(m.store.Get())
+				ci := ClipboardItem{
+					ID:             "clip-" + randomHex(5),
+					GroupID:        PersonalGroupID,
+					Content:        item.Text,
+					FromDeviceID:   "host",
+					FromDeviceName: senderName,
+					CreatedAt:      item.CreatedAt,
+				}
+				m.clipboard = append([]ClipboardItem{ci}, m.clipboard...)
+				if len(m.clipboard) > maxClipboardItems {
+					m.clipboard = m.clipboard[:maxClipboardItems]
+				}
+				cm := m.appendMessageLocked(ChatMessage{
+					ID:         "msg-" + ci.ID,
+					GroupID:    PersonalGroupID,
+					Kind:       "clipboard",
+					SenderID:   "host",
+					SenderName: senderName,
+					CreatedAt:  item.CreatedAt,
+					Text:       item.Text,
+				})
+				mirroredClip = &ci
+				mirroredMsg = &cm
+			}
+		}
+	}
 	m.saveQuickStateLocked()
 	m.mu.Unlock()
+	if mirroredClip != nil {
+		m.publish(Event{Type: "clipboard_added", Payload: *mirroredClip})
+	}
 
+	if mirroredMsg != nil {
+		m.publish(Event{Type: "message_added", Payload: *mirroredMsg})
+	}
 	m.publish(Event{Type: "quick_updated", Payload: item})
 	return item, nil
 }
@@ -485,6 +645,7 @@ func (m *Manager) gcImageIfUnreferencedLocked(imageID string) {
 		}
 	}
 	_ = os.Remove(filepath.Join(m.quickImagesDir(), imageID+".png"))
+	_ = os.Remove(filepath.Join(m.quickImagesDir(), imageID+"_thumb.jpg"))
 }
 
 // CreatePinboard creates a colored fixed snippet board (defaults to "未命名").
@@ -657,7 +818,18 @@ func (m *Manager) UpdateQuickClip(id string, title, text, ocrText *string) (Quic
 					list[i].ContentHash = "txt:" + hashText(*text)
 				}
 				if ocrText != nil {
-					list[i].OCRText = truncateOCR(*ocrText)
+					cleanOCR := truncateOCR(*ocrText)
+					list[i].OCRText = cleanOCR
+					// Also enrich mirrored PersonalGroup image message with OCR text
+					if list[i].ImageID != "" {
+						for mi := range m.messages {
+							if m.messages[mi].Kind == "image" && m.messages[mi].ImageID == list[i].ImageID {
+								m.messages[mi].OCRText = cleanOCR
+								m.saveStateLocked()
+								break
+							}
+						}
+					}
 				}
 				return list[i], true
 			}
@@ -764,4 +936,54 @@ func truncateOCR(s string) string {
 		return string(runes[:8000])
 	}
 	return s
+}
+
+
+// MarkOwnClipboardText tells the daemon clipboard watcher to ignore the next poll matching text,
+// preventing copies triggered from QuickPanel from being re-ingested and reordering history.
+func (m *Manager) MarkOwnClipboardText(text string) {
+	if len(text) == 0 {
+		return
+	}
+	h := hashText(text)
+	m.mu.Lock()
+	m.lastClipHash = h
+	m.mu.Unlock()
+}
+
+
+// TouchDesktopObserver marks the native GUI clipboard observer (Ferry.app) as active for 45s,
+// suppressing redundant root-daemon launchctl/sudo/pbpaste subprocess polling.
+func (m *Manager) TouchDesktopObserver() {
+	m.mu.Lock()
+	m.desktopObserverUntil = time.Now().Add(45 * time.Second)
+	m.mu.Unlock()
+}
+
+
+// BumpQuickClip moves an existing live-history item to position 0 (latest) immediately.
+// Pinned items inside Pinboards keep their fixed board order.
+func (m *Manager) BumpQuickClip(id string) (QuickClipItem, bool) {
+	m.mu.Lock()
+	for i, existing := range m.quickHistory {
+		if existing.ID == id {
+			updated := existing
+			updated.CreatedAt = time.Now().UnixMilli()
+			if i > 0 {
+				m.quickHistory = append(m.quickHistory[:i], m.quickHistory[i+1:]...)
+				m.quickHistory = append([]QuickClipItem{updated}, m.quickHistory...)
+			} else {
+				m.quickHistory[0] = updated
+			}
+			if (updated.Kind == "text" || updated.Kind == "link") && updated.Text != "" {
+				m.lastClipHash = hashText(updated.Text)
+			}
+			m.saveQuickStateLocked()
+			m.mu.Unlock()
+			m.publish(Event{Type: "quick_updated", Payload: updated})
+			return updated, true
+		}
+	}
+	m.mu.Unlock()
+	return QuickClipItem{}, false
 }

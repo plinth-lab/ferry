@@ -6,9 +6,14 @@
 #import <ApplicationServices/ApplicationServices.h>
 #import <Vision/Vision.h>
 #import <dispatch/dispatch.h>
+#import <string.h>
+#import <stdint.h>
 #import "quickpanel_darwin.h"
 
 extern void ferryQuickOnClipCaptured(const char *jsonStr);
+extern void ferryQuickOnImageCaptured(const char *jsonStr, const void *imgPtr, size_t imgLen);
+extern void ferryQuickIgnoreTextHash(const char *textStr);
+extern void ferryQuickBumpItem(const char *itemIDStr);
 
 @interface FerryQuickPanel : NSPanel
 @end
@@ -18,8 +23,9 @@ extern void ferryQuickOnClipCaptured(const char *jsonStr);
 - (BOOL)canBecomeMainWindow { return NO; }
 @end
 
-@interface FerryQuickController : NSObject <WKScriptMessageHandler, WKNavigationDelegate>
+@interface FerryQuickController : NSObject <WKScriptMessageHandler, WKNavigationDelegate, NSWindowDelegate>
 - (void)pollPasteboard:(NSTimer *)timer;
+- (void)handleExternalSpaceOrAppChange:(NSNotification *)note;
 @end
 
 static FerryQuickPanel *gPanel = nil;
@@ -28,24 +34,62 @@ static FerryQuickController *gController = nil;
 static NSString *gPanelURL = nil;
 static NSRunningApplication *gPrevApp = nil;
 static id gGlobalMouseMonitor = nil;
+static id gLocalMouseMonitor = nil;
 static NSTimer *gClipTimer = nil;
 static NSInteger gLastChangeCount = -1;
 static NSInteger gIgnoredChangeCount = -1;
+static CFTimeInterval gShownAt = 0;
+static CFTimeInterval gLastToggleAt = 0;
+static uint64_t gRevealSeq = 0;
 static NSMutableSet<NSString *> *gSentIconBundles = nil;
 static EventHotKeyRef gHotKeyRef = NULL;
 static char gHotkeyLabel[32] = "⇧⌘V";
+
+static void ferryQuickEvalToast(NSString *msg) {
+    if (gWebView == nil || msg == nil) return;
+    NSString *escaped = [msg stringByReplacingOccurrencesOfString:@"\\" withString:@"\\\\"];
+    escaped = [escaped stringByReplacingOccurrencesOfString:@"'" withString:@"\\'"];
+    NSString *js = [NSString stringWithFormat:@"window.__ferryQuickToast && window.__ferryQuickToast('%@')", escaped];
+    [gWebView evaluateJavaScript:js completionHandler:nil];
+}
+
+static void ferryQuickSyncMetaJS(void) {
+    if (gWebView == nil) return;
+    BOOL trusted = AXIsProcessTrusted();
+    NSString *js = [NSString stringWithFormat:@"window.__ferryQuickSetMeta && window.__ferryQuickSetMeta(%s, '%s')",
+                    trusted ? "true" : "false", gHotkeyLabel];
+    [gWebView evaluateJavaScript:js completionHandler:nil];
+}
 
 static void ferryQuickStopMouseMonitor(void) {
     if (gGlobalMouseMonitor != nil) {
         [NSEvent removeMonitor:gGlobalMouseMonitor];
         gGlobalMouseMonitor = nil;
     }
+    if (gLocalMouseMonitor != nil) {
+        [NSEvent removeMonitor:gLocalMouseMonitor];
+        gLocalMouseMonitor = nil;
+    }
 }
 
 static void ferryQuickHideOnMain(void) {
+    gRevealSeq++;
     ferryQuickStopMouseMonitor();
     if (gPanel != nil && [gPanel isVisible]) {
+        [gPanel resignKeyWindow];
         [gPanel orderOut:nil];
+        [gPanel setAlphaValue:1.0];
+        if (gWebView != nil) {
+            [gWebView evaluateJavaScript:@"window.__ferryQuickOnHide && window.__ferryQuickOnHide()" completionHandler:nil];
+        }
+    }
+}
+
+static void ferryQuickRevealNow(uint64_t seq) {
+    if (gPanel == nil || ![gPanel isVisible]) return;
+    if (seq != 0 && seq != gRevealSeq) return;
+    if ([gPanel alphaValue] < 0.99) {
+        [gPanel setAlphaValue:1.0];
     }
 }
 
@@ -62,15 +106,21 @@ static void ferryQuickEnsurePanel(void) {
                     backing:NSBackingStoreBuffered
                       defer:NO];
     [gPanel setLevel:NSPopUpMenuWindowLevel];
+    [gPanel setFloatingPanel:YES];
+    [gPanel setWorksWhenModal:YES];
+    [gPanel setBecomesKeyOnlyIfNeeded:NO];
     [gPanel setCollectionBehavior:(NSWindowCollectionBehaviorCanJoinAllSpaces |
                                    NSWindowCollectionBehaviorFullScreenAuxiliary |
-                                   NSWindowCollectionBehaviorTransient)];
-    [gPanel setOpaque:NO];
-    [gPanel setBackgroundColor:[NSColor clearColor]];
+                                   NSWindowCollectionBehaviorStationary |
+                                   NSWindowCollectionBehaviorIgnoresCycle)];
+    // Solid opaque panel + opaque WKWebView: ZERO behind-window vibrancy flicker & maximum 120fps WebKit compositing!
+    [gPanel setOpaque:YES];
+    [gPanel setBackgroundColor:[NSColor windowBackgroundColor]];
     [gPanel setHasShadow:YES];
     [gPanel setHidesOnDeactivate:NO];
     [gPanel setMovable:NO];
     [gPanel setReleasedWhenClosed:NO];
+    [gPanel setDelegate:gController];
 
     WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
     WKUserContentController *ucc = [[WKUserContentController alloc] init];
@@ -81,7 +131,7 @@ static void ferryQuickEnsurePanel(void) {
     gWebView = [[WKWebView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height) configuration:cfg];
     [cfg release];
     [gWebView setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
-    [gWebView setValue:@NO forKey:@"drawsBackground"];
+    [gWebView setValue:@YES forKey:@"drawsBackground"];
     gWebView.navigationDelegate = gController;
 
     [gPanel setContentView:gWebView];
@@ -118,27 +168,60 @@ static void ferryQuickShowOnMain(void) {
     NSScreen *scr = ferryScreenForMouse();
     if (scr != nil) {
         NSRect sf = scr.frame;
-        [gPanel setFrame:NSMakeRect(sf.origin.x, sf.origin.y, sf.size.width, 342) display:YES];
+        NSRect targetFrame = NSMakeRect(sf.origin.x, sf.origin.y, sf.size.width, 342);
+        if (!NSEqualRects(gPanel.frame, targetFrame)) {
+            [gPanel setFrame:targetFrame display:YES];
+        }
     }
 
-    [gPanel makeKeyAndOrderFront:nil];
+    // Zero-flash reveal: order front at alpha=0 so WebKit wakes up and paints the fresh list
+    // BEFORE becoming visible; Vue posts readyToReveal right after rAF (with 65ms hard fallback).
+    uint64_t seq = ++gRevealSeq;
+    [gPanel setLevel:NSPopUpMenuWindowLevel];
+    [gPanel setAlphaValue:0.0];
+    [gPanel orderFrontRegardless];
+    [gPanel makeKeyWindow];
+    gShownAt = CFAbsoluteTimeGetCurrent();
+
     if (gWebView != nil) {
         [gPanel makeFirstResponder:gWebView];
-        [gWebView evaluateJavaScript:@"window.__ferryQuickOnShow && window.__ferryQuickOnShow()" completionHandler:nil];
+        ferryQuickSyncMetaJS();
+        NSString *js = [NSString stringWithFormat:@"window.__ferryQuickOnShow ? window.__ferryQuickOnShow(%llu) : null", seq];
+        [gWebView evaluateJavaScript:js completionHandler:nil];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(65 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            ferryQuickRevealNow(seq);
+        });
+    } else {
+        [gPanel setAlphaValue:1.0];
     }
 
     ferryQuickStopMouseMonitor();
-    gGlobalMouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:(NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown)
+    NSEventMask clickMask = (NSEventMaskLeftMouseDown | NSEventMaskRightMouseDown | NSEventMaskOtherMouseDown);
+    gGlobalMouseMonitor = [NSEvent addGlobalMonitorForEventsMatchingMask:clickMask
                                                                  handler:^(NSEvent *event) {
         if (gPanel == nil || ![gPanel isVisible]) return;
+        if ((CFAbsoluteTimeGetCurrent() - gShownAt) < 0.22) return;
         NSPoint loc = [NSEvent mouseLocation];
-        if (!NSPointInRect(loc, gPanel.frame)) {
+        NSRect hitRect = NSInsetRect(gPanel.frame, -2, -2);
+        if (!NSPointInRect(loc, hitRect)) {
             ferryQuickHideOnMain();
         }
+    }];
+    gLocalMouseMonitor = [NSEvent addLocalMonitorForEventsMatchingMask:clickMask
+                                                               handler:^NSEvent *(NSEvent *event) {
+        if (gPanel != nil && [gPanel isVisible] && (CFAbsoluteTimeGetCurrent() - gShownAt) >= 0.22) {
+            if (event.window != gPanel) {
+                ferryQuickHideOnMain();
+            }
+        }
+        return event;
     }];
 }
 
 static void ferryQuickToggleOnMain(void) {
+    CFTimeInterval now = CFAbsoluteTimeGetCurrent();
+    if ((now - gLastToggleAt) < 0.18) return;
+    gLastToggleAt = now;
     if (gPanel != nil && [gPanel isVisible]) {
         ferryQuickHideOnMain();
     } else {
@@ -163,7 +246,6 @@ static void ferryRegisterGlobalHotkey(void) {
     hkID.signature = 'FRYQ';
     hkID.id = 1;
 
-    // Try Shift+Cmd+V first; if already occupied (e.g., Paste running), fall back to Option+Cmd+V
     OSStatus st = RegisterEventHotKey(9, cmdKey | shiftKey, hkID, GetApplicationEventTarget(), 0, &gHotKeyRef);
     if (st == noErr) {
         snprintf(gHotkeyLabel, sizeof(gHotkeyLabel), "⇧⌘V");
@@ -174,11 +256,61 @@ static void ferryRegisterGlobalHotkey(void) {
         snprintf(gHotkeyLabel, sizeof(gHotkeyLabel), "⌥⌘V");
         return;
     }
-    // Last fallback: Ctrl+Shift+V
     st = RegisterEventHotKey(9, controlKey | shiftKey, hkID, GetApplicationEventTarget(), 0, &gHotKeyRef);
     if (st == noErr) {
         snprintf(gHotkeyLabel, sizeof(gHotkeyLabel), "⌃⇧V");
     }
+}
+
+// Writes pre-prepared PNG (+ optional TIFF generated off-main-thread) to NSPasteboard on main thread (0ms freeze!)
+static void ferryWritePreparedImageToPasteboard(NSData *pngData, NSData *tiffData) {
+    if (pngData == nil || pngData.length == 0) return;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    [pb clearContents];
+    if (tiffData != nil && tiffData.length > 0) {
+        [pb declareTypes:@[NSPasteboardTypePNG, NSPasteboardTypeTIFF] owner:nil];
+        [pb setData:pngData forType:NSPasteboardTypePNG];
+        [pb setData:tiffData forType:NSPasteboardTypeTIFF];
+    } else {
+        [pb declareTypes:@[NSPasteboardTypePNG] owner:nil];
+        [pb setData:pngData forType:NSPasteboardTypePNG];
+    }
+    gIgnoredChangeCount = pb.changeCount;
+    gLastChangeCount = pb.changeCount;
+}
+
+static void ferrySendSyntheticCmdV(void) {
+    CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStatePrivate);
+    CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, true);   // 'v'
+    CGEventRef up   = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, false);
+    if (down != NULL) {
+        CGEventSetFlags(down, kCGEventFlagMaskCommand);
+        CGEventPost(kCGSessionEventTap, down);
+        CFRelease(down);
+    }
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(18 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        if (up != NULL) {
+            CGEventSetFlags(up, kCGEventFlagMaskCommand);
+            CGEventPost(kCGSessionEventTap, up);
+            CFRelease(up);
+        }
+        if (src != NULL) CFRelease(src);
+    });
+}
+
+// Fast 0.001ms PNG IHDR width/height reader (avoids decoding 3K Retina bitmaps on capture!)
+static BOOL ferryReadPNGDimensions(NSData *png, NSInteger *outW, NSInteger *outH) {
+    if (png == nil || png.length < 24) return NO;
+    const uint8_t *b = (const uint8_t *)png.bytes;
+    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+    if (memcmp(b, sig, 8) != 0) return NO;
+    if (memcmp(b + 12, "IHDR", 4) != 0) return NO;
+    uint32_t w = ((uint32_t)b[16] << 24) | ((uint32_t)b[17] << 16) | ((uint32_t)b[18] << 8) | (uint32_t)b[19];
+    uint32_t h = ((uint32_t)b[20] << 24) | ((uint32_t)b[21] << 16) | ((uint32_t)b[22] << 8) | (uint32_t)b[23];
+    if (w == 0 || h == 0 || w > 32768 || h > 32768) return NO;
+    if (outW) *outW = (NSInteger)w;
+    if (outH) *outH = (NSInteger)h;
+    return YES;
 }
 
 static void ferryWriteAndOptionallyPaste(NSDictionary *msg, BOOL doPaste) {
@@ -186,54 +318,94 @@ static void ferryWriteAndOptionallyPaste(NSDictionary *msg, BOOL doPaste) {
     NSString *text = [msg objectForKey:@"text"];
     NSString *imageUrl = [msg objectForKey:@"imageUrl"];
     NSString *filePath = [msg objectForKey:@"filePath"];
+    NSString *itemId = [msg objectForKey:@"itemId"];
+    BOOL shouldBump = [[msg objectForKey:@"bump"] boolValue];
 
-    void (^finishPaste)(void) = ^{
+    void (^bumpIfNeeded)(void) = ^{
+        if (shouldBump && [itemId isKindOfClass:[NSString class]] && itemId.length > 0) {
+            NSString *idCopy = [itemId copy];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                ferryQuickBumpItem([idCopy UTF8String]);
+                [idCopy release];
+            });
+        }
+    };
+
+    void (^finishAction)(BOOL wroteOK) = ^(BOOL wroteOK) {
+        if (!wroteOK) {
+            ferryQuickEvalToast(@"复制失败：内容不可用");
+            return;
+        }
+        bumpIfNeeded();
+
+        // Always close the QuickPanel immediately once copy or paste succeeds!
         ferryQuickHideOnMain();
-        if (!doPaste) return;
 
-        if (gPrevApp != nil && !gPrevApp.terminated) {
+        if (!doPaste) {
+            return;
+        }
+
+        BOOL trusted = AXIsProcessTrusted();
+        ferryQuickSyncMetaJS();
+        if (!trusted) {
+            return;
+        }
+
+        if (gPrevApp != nil && !gPrevApp.terminated && ![gPrevApp isActive]) {
             if (@available(macOS 14.0, *)) {
-                [gPrevApp activateWithOptions:0];
+                [[NSApplication sharedApplication] yieldActivationToApplication:gPrevApp];
+                [gPrevApp activateWithOptions:NSApplicationActivateAllWindows];
             } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-                [gPrevApp activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+                [gPrevApp activateWithOptions:(NSApplicationActivateAllWindows | NSApplicationActivateIgnoringOtherApps)];
 #pragma clang diagnostic pop
             }
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(85 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(135 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             if (!AXIsProcessTrusted()) return;
-            CGEventSourceRef src = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-            CGEventRef down = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, true);   // 'v'
-            CGEventRef up   = CGEventCreateKeyboardEvent(src, (CGKeyCode)9, false);
-            CGEventSetFlags(down, kCGEventFlagMaskCommand);
-            CGEventSetFlags(up, kCGEventFlagMaskCommand);
-            CGEventPost(kCGHIDEventTap, down);
-            CGEventPost(kCGHIDEventTap, up);
-            CFRelease(down);
-            CFRelease(up);
-            if (src != NULL) CFRelease(src);
+            ferrySendSyntheticCmdV();
         });
     };
 
     if ([kind isEqualToString:@"image"] && [imageUrl isKindOfClass:[NSString class]] && imageUrl.length > 0) {
-        NSURL *u = [NSURL URLWithString:imageUrl];
-        if (u != nil) {
+        NSURL *baseU = (gPanelURL != nil) ? [NSURL URLWithString:gPanelURL] : nil;
+        NSURL *u = (baseU != nil) ? [[NSURL URLWithString:imageUrl relativeToURL:baseU] absoluteURL] : [NSURL URLWithString:imageUrl];
+        if (u != nil && u.scheme != nil) {
+            NSURL *reqURL = [u retain];
+            // Hide panel immediately for snappy feel while background thread fetches PNG + builds TIFF!
+            ferryQuickHideOnMain();
             dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                NSData *pngData = [NSData dataWithContentsOfURL:u];
-                dispatch_async(dispatch_get_main_queue(), ^{
+                @autoreleasepool {
+                    NSData *pngData = [NSData dataWithContentsOfURL:reqURL];
+                    [reqURL release];
+                    NSData *tiffData = nil;
                     if (pngData != nil && pngData.length > 0) {
-                        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-                        [pb clearContents];
-                        [pb setData:pngData forType:NSPasteboardTypePNG];
-                        gIgnoredChangeCount = pb.changeCount;
-                        gLastChangeCount = pb.changeCount;
+                        NSImage *img = [[NSImage alloc] initWithData:pngData];
+                        if (img != nil) {
+                            tiffData = [[img TIFFRepresentation] retain];
+                            [img release];
+                        }
+                        [pngData retain];
                     }
-                    finishPaste();
-                });
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        if (pngData != nil && pngData.length > 0) {
+                            ferryWritePreparedImageToPasteboard(pngData, tiffData);
+                            [pngData release];
+                            if (tiffData != nil) [tiffData release];
+                            finishAction(YES);
+                        } else {
+                            if (tiffData != nil) [tiffData release];
+                            finishAction(NO);
+                        }
+                    });
+                }
             });
             return;
         }
+        finishAction(NO);
+        return;
     }
 
     if ([kind isEqualToString:@"file"] && [filePath isKindOfClass:[NSString class]] && filePath.length > 0) {
@@ -244,9 +416,11 @@ static void ferryWriteAndOptionallyPaste(NSDictionary *msg, BOOL doPaste) {
             [pb writeObjects:@[fu]];
             gIgnoredChangeCount = pb.changeCount;
             gLastChangeCount = pb.changeCount;
-            finishPaste();
+            finishAction(YES);
             return;
         }
+        finishAction(NO);
+        return;
     }
 
     if ([text isKindOfClass:[NSString class]] && text.length > 0) {
@@ -255,8 +429,16 @@ static void ferryWriteAndOptionallyPaste(NSDictionary *msg, BOOL doPaste) {
         [pb setString:text forType:NSPasteboardTypeString];
         gIgnoredChangeCount = pb.changeCount;
         gLastChangeCount = pb.changeCount;
+
+        NSString *txtCopy = [text copy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            ferryQuickIgnoreTextHash([txtCopy UTF8String]);
+            [txtCopy release];
+        });
+        finishAction(YES);
+        return;
     }
-    finishPaste();
+    finishAction(NO);
 }
 
 static NSString *ferryEncodeAppIconPNG(NSRunningApplication *app) {
@@ -285,12 +467,14 @@ static NSString *ferryEncodeAppIconPNG(NSRunningApplication *app) {
     return [png base64EncodedStringWithOptions:0];
 }
 
-
-static NSString *ferryRecognizeImageOCR(NSData *imgData) {
-    if (imgData == nil || imgData.length == 0) return nil;
+// Exported to Go for Stage 2 non-blocking background Vision OCR after image is already in QuickPanel
+char *ferryQuickRecognizeOCRBytes(const void *data, size_t len) {
+    if (data == NULL || len == 0) return NULL;
     @autoreleasepool {
+        NSData *imgData = [NSData dataWithBytesNoCopy:(void *)data length:len freeWhenDone:NO];
+        if (imgData == nil) return NULL;
         VNImageRequestHandler *handler = [[VNImageRequestHandler alloc] initWithData:imgData options:@{}];
-        if (handler == nil) return nil;
+        if (handler == nil) return NULL;
 
         __block NSMutableArray<NSString *> *lines = [NSMutableArray array];
         VNRecognizeTextRequest *req = [[VNRecognizeTextRequest alloc] initWithCompletionHandler:^(VNRequest *request, NSError *error) {
@@ -311,12 +495,14 @@ static NSString *ferryRecognizeImageOCR(NSData *imgData) {
         [req release];
         [handler release];
 
-        if (lines.count == 0) return nil;
+        if (lines.count == 0) return NULL;
         NSString *joined = [lines componentsJoinedByString:@"\n"];
         if (joined.length > 6000) {
             joined = [joined substringToIndex:6000];
         }
-        return [joined copy]; // caller releases
+        const char *utf8 = [joined UTF8String];
+        if (utf8 == NULL) return NULL;
+        return strdup(utf8);
     }
 }
 
@@ -327,6 +513,9 @@ static NSString *ferryRecognizeImageOCR(NSData *imgData) {
     NSString *action = [dict objectForKey:@"action"];
     if ([action isEqualToString:@"hide"]) {
         ferryQuickHideOnMain();
+    } else if ([action isEqualToString:@"readyToReveal"]) {
+        uint64_t seq = [[dict objectForKey:@"seq"] unsignedLongLongValue];
+        ferryQuickRevealNow(seq);
     } else if ([action isEqualToString:@"paste"]) {
         ferryWriteAndOptionallyPaste(dict, YES);
     } else if ([action isEqualToString:@"copy"]) {
@@ -334,19 +523,39 @@ static NSString *ferryRecognizeImageOCR(NSData *imgData) {
     } else if ([action isEqualToString:@"requestAccessibility"]) {
         NSDictionary *opts = @{(id)kAXTrustedCheckOptionPrompt: @YES};
         AXIsProcessTrustedWithOptions((CFDictionaryRef)opts);
+        NSURL *prefURL = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+        if (prefURL != nil) {
+            [[NSWorkspace sharedWorkspace] openURL:prefURL];
+        }
     } else if ([action isEqualToString:@"getMeta"]) {
-        BOOL trusted = AXIsProcessTrusted();
-        NSString *js = [NSString stringWithFormat:@"window.__ferryQuickSetMeta && window.__ferryQuickSetMeta(%s, '%s')",
-                        trusted ? "true" : "false", gHotkeyLabel];
-        [gWebView evaluateJavaScript:js completionHandler:nil];
+        ferryQuickSyncMetaJS();
     }
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
-    BOOL trusted = AXIsProcessTrusted();
-    NSString *js = [NSString stringWithFormat:@"window.__ferryQuickSetMeta && window.__ferryQuickSetMeta(%s, '%s')",
-                    trusted ? "true" : "false", gHotkeyLabel];
-    [webView evaluateJavaScript:js completionHandler:nil];
+    ferryQuickSyncMetaJS();
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    if (gPanel == nil || ![gPanel isVisible]) return;
+    if ((CFAbsoluteTimeGetCurrent() - gShownAt) < 0.22) return;
+    ferryQuickHideOnMain();
+}
+
+- (void)handleExternalSpaceOrAppChange:(NSNotification *)note {
+    if (gPanel == nil || ![gPanel isVisible]) return;
+    NSString *name = note.name;
+    // Space switch, screen sleep, or session lock ALWAYS dismiss immediately
+    if ([name isEqualToString:NSWorkspaceActiveSpaceDidChangeNotification] ||
+        [name isEqualToString:NSWorkspaceScreensDidSleepNotification] ||
+        [name isEqualToString:NSWorkspaceSessionDidResignActiveNotification] ||
+        [name isEqualToString:NSApplicationDidChangeScreenParametersNotification]) {
+        ferryQuickHideOnMain();
+        return;
+    }
+    // Switching foreground app (Cmd+Tab, Dock, Spotlight, other screen app)
+    if ((CFAbsoluteTimeGetCurrent() - gShownAt) < 0.25) return;
+    ferryQuickHideOnMain();
 }
 
 - (void)pollPasteboard:(NSTimer *)timer {
@@ -356,7 +565,6 @@ static NSString *ferryRecognizeImageOCR(NSData *imgData) {
     gLastChangeCount = cc;
     if (cc == gIgnoredChangeCount) return;
 
-    // Ignore concealed / transient password-manager pasteboard items (1Password, Keychain, etc.)
     NSArray<NSPasteboardType> *types = pb.types;
     for (NSString *t in types) {
         if ([t isEqualToString:@"org.nspasteboard.ConcealedType"] ||
@@ -383,7 +591,7 @@ static NSString *ferryRecognizeImageOCR(NSData *imgData) {
         }
     }
 
-    // 1. Check File URL first (only when not accompanied by rich text string unless pure file copy)
+    // 1. Check File URL first
     NSString *fileUrlStr = [pb stringForType:NSPasteboardTypeFileURL];
     if (fileUrlStr.length > 0) {
         NSURL *fu = [NSURL URLWithString:fileUrlStr];
@@ -404,40 +612,55 @@ static NSString *ferryRecognizeImageOCR(NSData *imgData) {
         }
     }
 
-    // 2. Check Image (PNG / TIFF) when no plain text string (screenshots, Copy Image in Chrome, etc.)
+    // 2. Check Image (PNG / TIFF):
+    //    Stage 1 ingests IMMEDIATELY (0.001ms PNG IHDR fast path, zero OCR wait!);
+    //    Stage 2 runs Vision OCR async in Go background goroutine.
     NSString *plainText = [pb stringForType:NSPasteboardTypeString];
     NSData *pngData = [pb dataForType:NSPasteboardTypePNG];
     NSData *tiffData = (pngData == nil) ? [pb dataForType:NSPasteboardTypeTIFF] : nil;
-    if ((pngData != nil || tiffData != nil) && (plainText == nil || plainText.length == 0)) {
-        NSData *rawImg = pngData ?: tiffData;
-        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:rawImg];
-        if (rep != nil) {
-            NSData *finalPng = pngData ?: [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
-            if (finalPng != nil && finalPng.length > 0 && finalPng.length <= 10 * 1024 * 1024) {
-                payload[@"kind"] = @"image";
-                payload[@"image_base64"] = [finalPng base64EncodedStringWithOptions:0];
-                payload[@"width"] = @(rep.pixelsWide);
-                payload[@"height"] = @(rep.pixelsHigh);
-                NSMutableDictionary *asyncPayload = [payload mutableCopy];
-                NSData *ocrData = [finalPng copy];
-                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                    NSString *ocr = ferryRecognizeImageOCR(ocrData);
-                    if (ocr != nil && ocr.length > 0) {
-                        asyncPayload[@"ocr_text"] = ocr;
+    BOOL hasRichDocText = ([pb dataForType:NSPasteboardTypeRTF] != nil);
+    BOOL plainIsEmptyOrShortTag = (plainText == nil || plainText.length == 0 ||
+                                   (plainText.length < 260 && [plainText rangeOfString:@"\n"].location == NSNotFound));
+    if ((pngData != nil || tiffData != nil) && !hasRichDocText && plainIsEmptyOrShortTag) {
+        NSData *pngCopy = pngData ? [pngData copy] : nil;
+        NSData *tiffCopy = (pngData == nil && tiffData != nil) ? [tiffData copy] : nil;
+        NSMutableDictionary *asyncPayload = [payload mutableCopy];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            @autoreleasepool {
+                NSData *finalPng = nil;
+                NSInteger imgW = 0, imgH = 0;
+
+                if (pngCopy != nil && ferryReadPNGDimensions(pngCopy, &imgW, &imgH)) {
+                    // Ultra-fast path: already PNG, zero pixel decoding!
+                    finalPng = pngCopy;
+                } else {
+                    NSData *rawImg = pngCopy ?: tiffCopy;
+                    NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:rawImg];
+                    if (rep != nil) {
+                        imgW = rep.pixelsWide;
+                        imgH = rep.pixelsHigh;
+                        finalPng = pngCopy ?: [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
                     }
-                    if (ocr != nil) [ocr release];
-                    [ocrData release];
+                }
+
+                if (finalPng != nil && finalPng.length > 0 && finalPng.length <= 10 * 1024 * 1024) {
+                    asyncPayload[@"kind"] = @"image";
+                    asyncPayload[@"image_base64"] = [finalPng base64EncodedStringWithOptions:0];
+                    if (imgW > 0) asyncPayload[@"width"] = @(imgW);
+                    if (imgH > 0) asyncPayload[@"height"] = @(imgH);
                     NSData *jd = [NSJSONSerialization dataWithJSONObject:asyncPayload options:0 error:nil];
-                    [asyncPayload release];
                     if (jd != nil) {
                         NSString *js = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding];
-                        ferryQuickOnClipCaptured([js UTF8String]);
+                        ferryQuickOnImageCaptured([js UTF8String], finalPng.bytes, finalPng.length);
                         [js release];
                     }
-                });
-                return;
+                }
+                if (pngCopy != nil) [pngCopy release];
+                if (tiffCopy != nil) [tiffCopy release];
+                [asyncPayload release];
             }
-        }
+        });
+        return;
     }
 
     // 3. Plain text / URL
@@ -453,6 +676,29 @@ static NSString *ferryRecognizeImageOCR(NSData *imgData) {
 }
 @end
 
+void ferryQuickCopyImageURL(const char *imageURL) {
+    if (imageURL == NULL) return;
+    NSString *urlStr = [[NSString alloc] initWithUTF8String:imageURL];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            NSURL *u = [NSURL URLWithString:urlStr];
+            [urlStr release];
+            if (u == nil) return;
+            NSData *pngData = [NSData dataWithContentsOfURL:u];
+            if (pngData == nil || pngData.length == 0) return;
+            NSImage *img = [[NSImage alloc] initWithData:pngData];
+            NSData *tiffData = (img != nil) ? [[img TIFFRepresentation] retain] : nil;
+            if (img != nil) [img release];
+            [pngData retain];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                ferryWritePreparedImageToPasteboard(pngData, tiffData);
+                [pngData release];
+                if (tiffData != nil) [tiffData release];
+            });
+        }
+    });
+}
+
 void ferryQuickStart(const char *panelURL) {
     NSString *urlStr = panelURL ? [[NSString alloc] initWithUTF8String:panelURL] : nil;
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -465,13 +711,19 @@ void ferryQuickStart(const char *panelURL) {
         gSentIconBundles = [[NSMutableSet alloc] init];
         gLastChangeCount = [NSPasteboard generalPasteboard].changeCount;
 
+        NSNotificationCenter *wsNC = [[NSWorkspace sharedWorkspace] notificationCenter];
+        [wsNC addObserver:gController selector:@selector(handleExternalSpaceOrAppChange:) name:NSWorkspaceActiveSpaceDidChangeNotification object:nil];
+        [wsNC addObserver:gController selector:@selector(handleExternalSpaceOrAppChange:) name:NSWorkspaceDidActivateApplicationNotification object:nil];
+        [wsNC addObserver:gController selector:@selector(handleExternalSpaceOrAppChange:) name:NSWorkspaceScreensDidSleepNotification object:nil];
+        [wsNC addObserver:gController selector:@selector(handleExternalSpaceOrAppChange:) name:NSWorkspaceSessionDidResignActiveNotification object:nil];
+        [[NSNotificationCenter defaultCenter] addObserver:gController selector:@selector(handleExternalSpaceOrAppChange:) name:NSApplicationDidChangeScreenParametersNotification object:nil];
+
         ferryRegisterGlobalHotkey();
-        // Pre-warm panel lazily after 1.5s so first hotkey press is instant (<30ms)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1200 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
             ferryQuickEnsurePanel();
         });
 
-        gClipTimer = [[NSTimer scheduledTimerWithTimeInterval:0.55
+        gClipTimer = [[NSTimer scheduledTimerWithTimeInterval:0.25
                                                        target:gController
                                                      selector:@selector(pollPasteboard:)
                                                      userInfo:nil
@@ -513,6 +765,8 @@ void ferryQuickTeardown(void) {
             gWebView = nil;
         }
         if (gController != nil) {
+            [[[NSWorkspace sharedWorkspace] notificationCenter] removeObserver:gController];
+            [[NSNotificationCenter defaultCenter] removeObserver:gController];
             [gController release];
             gController = nil;
         }

@@ -70,6 +70,7 @@ const pinned = ref<QuickClipItem[]>([])
 const sourceApps = ref<SourceAppInfo[]>([])
 const activeTab = ref<string>('clipboard') // 'clipboard' | board.id
 const selectedIdx = ref(0)
+const renderLimit = ref(16)
 
 // Search & Filter State
 const searchOpen = ref(false)
@@ -120,6 +121,9 @@ function showToast(msg: string) {
   toastTimer = window.setTimeout(() => { toastMsg.value = '' }, 1800)
 }
 
+let pendingBumpItemId: string | null = null
+const haystackCache = new WeakMap<QuickClipItem, { bName: string; hay: string }>()
+
 function postNative(payload: Record<string, any>): boolean {
   const w = window as any
   if (w.webkit?.messageHandlers?.ferryQuick?.postMessage) {
@@ -127,6 +131,46 @@ function postNative(payload: Record<string, any>): boolean {
     return true
   }
   return false
+}
+
+function bumpHistoryLocally(itemId: string) {
+  const idx = history.value.findIndex(x => x.id === itemId)
+  if (idx > 0) {
+    const [moved] = history.value.splice(idx, 1)
+    moved.created_at = Date.now()
+    history.value.unshift(moved)
+  } else if (idx === 0) {
+    history.value[0].created_at = Date.now()
+  }
+}
+
+function upsertItemInPlace(it: QuickClipItem) {
+  if (!it || !it.id || !it.kind) return false
+  if (it.pinboard_id) {
+    const idx = pinned.value.findIndex(x => x.id === it.id)
+    if (idx >= 0) {
+      pinned.value[idx] = it
+    } else {
+      pinned.value.unshift(it)
+    }
+    return true
+  }
+  const idx = history.value.findIndex(x => x.id === it.id)
+  if (idx >= 0) {
+    const existing = history.value[idx]
+    if (it.created_at > existing.created_at && idx > 0) {
+      history.value.splice(idx, 1)
+      history.value.unshift(it)
+    } else {
+      history.value[idx] = it
+    }
+  } else {
+    history.value.unshift(it)
+    if (history.value.length > 200) {
+      history.value.length = 200
+    }
+  }
+  return true
 }
 
 const boardMap = computed(() => {
@@ -188,20 +232,25 @@ function matchesTimeFilter(ts: number): boolean {
 function matchesItemTokens(it: QuickClipItem, tokens: string[]): boolean {
   if (tokens.length === 0) return true
   const bName = it.pinboard_id ? (boardMap.value.get(it.pinboard_id)?.name || '') : ''
-  const hay = [
-    it.title,
-    it.text,
-    it.ocr_text,
-    it.file_name,
-    it.file_path,
-    it.source_app,
-    it.source_device,
-    bName,
-  ]
-    .filter(Boolean)
-    .join(' ')
-    .toLowerCase()
-  return tokens.every(tok => hay.includes(tok))
+  let cached = haystackCache.get(it)
+  if (!cached || cached.bName !== bName) {
+    const hay = [
+      it.title,
+      it.text,
+      it.ocr_text,
+      it.file_name,
+      it.file_path,
+      it.source_app,
+      it.source_device,
+      bName,
+    ]
+      .filter(Boolean)
+      .join(' ')
+      .toLowerCase()
+    cached = { bName, hay }
+    haystackCache.set(it, cached)
+  }
+  return tokens.every(tok => cached!.hay.includes(tok))
 }
 
 const visibleItems = computed<QuickClipItem[]>(() => {
@@ -221,6 +270,7 @@ const visibleItems = computed<QuickClipItem[]>(() => {
 // Live counts for filter popover pills (computed against current scope + query + app + time, ignoring kind)
 const kindCounts = computed(() => {
   const counts = { all: 0, image: 0, text: 0, link: 0, file: 0 }
+  if (!filterPopoverOpen.value) return counts
   const tokens = searchTokens.value
   for (const it of scopePool.value) {
     if (filterApp.value) {
@@ -293,6 +343,8 @@ function ocrMatchesQuery(item: QuickClipItem): boolean {
   return searchTokens.value.some(t => lower.includes(t))
 }
 
+const renderedItems = computed(() => visibleItems.value.slice(0, renderLimit.value))
+
 watch(visibleItems, (list) => {
   if (selectedIdx.value >= list.length) {
     selectedIdx.value = Math.max(0, list.length - 1)
@@ -301,6 +353,7 @@ watch(visibleItems, (list) => {
 
 watch(activeTab, () => {
   selectedIdx.value = 0
+  renderLimit.value = 16
   nextTick(() => {
     if (stripRef.value) stripRef.value.scrollLeft = 0
   })
@@ -359,6 +412,11 @@ function imageSrc(id?: string): string {
   return apiURL(`/api/connect/quick/images/${encodeURIComponent(id)}`)
 }
 
+function thumbSrc(id?: string): string {
+  if (!id) return ''
+  return apiURL(`/api/connect/quick/images/${encodeURIComponent(id)}?thumb=1`)
+}
+
 function iconSrc(id?: string): string {
   if (!id) return ''
   return apiURL(`/api/connect/quick/icons/${encodeURIComponent(id)}`)
@@ -380,22 +438,58 @@ function cardHeaderColor(item: QuickClipItem): string {
   }
 }
 
+function absoluteImageURL(id?: string): string {
+  if (!id) return ''
+  const src = imageSrc(id)
+  try {
+    return new URL(src, window.location.origin).href
+  } catch {
+    return src
+  }
+}
+
 async function triggerCardAction(item: QuickClipItem, mode: 'paste' | 'copy', overrideText?: string) {
+  const shouldBump = overrideText === undefined && !item.pinboard_id
   const payload = overrideText !== undefined
-    ? { action: mode, kind: 'text', text: overrideText, imageUrl: '', filePath: '' }
+    ? { action: mode, kind: 'text', text: overrideText, imageUrl: '', filePath: '', itemId: '', bump: false }
     : {
         action: mode,
         kind: item.kind,
         text: item.text || '',
-        imageUrl: item.image_id ? imageSrc(item.image_id) : '',
+        imageUrl: item.image_id ? absoluteImageURL(item.image_id) : '',
         filePath: item.file_path || '',
+        itemId: item.id,
+        bump: shouldBump,
       }
   if (postNative(payload)) {
+    if (shouldBump) {
+      pendingBumpItemId = item.id
+    }
     return
+  }
+  if (shouldBump) {
+    bumpHistoryLocally(item.id)
+  }
+  if (shouldBump) {
+    api(`/api/connect/quick/items/${encodeURIComponent(item.id)}/bump`, { method: 'POST' }).catch(() => {})
+  }
+  // Browser preview fallback
+  if (overrideText === undefined && item.kind === 'image' && item.image_id) {
+    try {
+      const resp = await fetch(absoluteImageURL(item.image_id))
+      const blob = await resp.blob()
+      const ClipboardItemCtor = (window as any).ClipboardItem
+      if (ClipboardItemCtor && navigator.clipboard?.write) {
+        await navigator.clipboard.write([new ClipboardItemCtor({ [blob.type || 'image/png']: blob })])
+        showToast('已复制图片')
+        return
+      }
+    } catch {}
   }
   const copyTxt = overrideText !== undefined ? overrideText : (item.text || item.ocr_text || '')
   if (copyTxt) {
     try {
+      await api('/api/connect/quick/ignore-hash', { method: 'POST', body: JSON.stringify({ text: copyTxt }) }).catch(() => {})
       await navigator.clipboard.writeText(copyTxt)
       showToast(mode === 'paste' ? '已写入剪贴板（桌面端将自动粘贴）' : '已复制')
     } catch {
@@ -622,6 +716,14 @@ async function onDropOnBoard(e: DragEvent, board: Pinboard) {
   if (item) await pinItemToBoard(item, board.id)
 }
 
+function onStripScroll() {
+  const el = stripRef.value
+  if (!el) return
+  if (renderLimit.value < visibleItems.value.length && el.scrollLeft + el.clientWidth >= el.scrollWidth - 420) {
+    renderLimit.value = Math.min(visibleItems.value.length, renderLimit.value + 16)
+  }
+}
+
 function onStripWheel(e: WheelEvent) {
   if (!stripRef.value) return
   if (Math.abs(e.deltaY) > Math.abs(e.deltaX)) {
@@ -640,6 +742,9 @@ function scrollSelectedIntoView() {
 function moveSelection(delta: number) {
   if (visibleItems.value.length === 0) return
   selectedIdx.value = Math.max(0, Math.min(visibleItems.value.length - 1, selectedIdx.value + delta))
+  if (selectedIdx.value >= renderLimit.value - 4) {
+    renderLimit.value = Math.min(visibleItems.value.length, selectedIdx.value + 14)
+  }
   scrollSelectedIntoView()
 }
 
@@ -792,40 +897,156 @@ function onKeyDown(e: KeyboardEvent) {
 }
 
 let tickTimer: number | null = null
+let sse: EventSource | null = null
+let sseReconnectTimer: number | null = null
+let sseRefreshTimer: number | null = null
+let sseConnected = false
 
-onMounted(async () => {
+function scheduleBackgroundSync() {
+  if (sseRefreshTimer !== null) return
+  sseRefreshTimer = window.setTimeout(async () => {
+    sseRefreshTimer = null
+    await loadState()
+  }, 55)
+}
+
+function connectLiveSSE() {
+  if (sse) {
+    try { sse.close() } catch {}
+    sse = null
+  }
+  sseConnected = false
+  try {
+    const es = new EventSource(apiURL('/api/connect/events'))
+    sse = es
+    es.addEventListener('ready', () => {
+      sseConnected = true
+    })
+    es.onmessage = (ev) => {
+      sseConnected = true
+      try {
+        const msg = JSON.parse(ev.data)
+        if (msg?.type === 'quick_updated') {
+          const p = msg.payload
+          if (p && typeof p === 'object' && typeof p.id === 'string' && typeof p.kind === 'string') {
+            upsertItemInPlace(p as QuickClipItem)
+            nowTick.value = Date.now()
+          } else {
+            scheduleBackgroundSync()
+          }
+        } else if (msg?.type === 'clipboard_added') {
+          scheduleBackgroundSync()
+        }
+      } catch {}
+    }
+    es.onerror = () => {
+      sseConnected = false
+      try { es.close() } catch {}
+      sse = null
+      if (sseReconnectTimer === null) {
+        sseReconnectTimer = window.setTimeout(() => {
+          sseReconnectTimer = null
+          connectLiveSSE()
+        }, 2500)
+      }
+    }
+  } catch {}
+}
+
+onMounted(() => {
   document.documentElement.classList.add('quick-panel-mode')
   document.body.classList.add('quick-panel-mode')
-  await initApiOrigin()
-  await loadState()
 
   window.addEventListener('keydown', onKeyDown)
   window.addEventListener('click', closeMenus)
 
   const w = window as any
-  w.__ferryQuickOnShow = async () => {
+  const startTick = () => {
+    if (tickTimer !== null) return
+    tickTimer = window.setInterval(() => { nowTick.value = Date.now() }, 30000)
+  }
+  const stopTick = () => {
+    if (tickTimer !== null) {
+      clearInterval(tickTimer)
+      tickTimer = null
+    }
+  }
+
+  // Kick off initial state load immediately while registering native hooks synchronously (zero startup race)
+  let initDone = false
+  const initPromise = (async () => {
+    await initApiOrigin()
+    await loadState()
+    initDone = true
+    connectLiveSSE()
+  })()
+
+  w.__ferryQuickOnShow = async (seq?: number) => {
     closeMenus()
     editModal.value = null
+    if (!initDone) {
+      await initPromise
+    }
+    if (pendingBumpItemId) {
+      bumpHistoryLocally(pendingBumpItemId)
+      pendingBumpItemId = null
+    }
     selectedIdx.value = 0
-    await loadState()
-    postNative({ action: 'getMeta' })
-    nextTick(() => {
-      if (stripRef.value) stripRef.value.scrollLeft = 0
-      rootRef.value?.focus()
-    })
+    renderLimit.value = 16
+    nowTick.value = Date.now()
+    startTick()
+    if (!sseConnected) {
+      await loadState()
+      connectLiveSSE()
+    }
+    await nextTick()
+    if (stripRef.value) stripRef.value.scrollLeft = 0
+    rootRef.value?.focus()
+
+    let revealed = false
+    const notifyReveal = () => {
+      if (revealed) return
+      revealed = true
+      postNative({ action: 'readyToReveal', seq: seq || 0 })
+    }
+    if (document.hidden) {
+      void stripRef.value?.offsetWidth
+      notifyReveal()
+    } else {
+      requestAnimationFrame(notifyReveal)
+      window.setTimeout(notifyReveal, 32)
+    }
+  }
+  w.__ferryQuickOnHide = () => {
+    closeMenus()
+    editModal.value = null
+    stopTick()
+    if (pendingBumpItemId) {
+      bumpHistoryLocally(pendingBumpItemId)
+      pendingBumpItemId = null
+    }
+    selectedIdx.value = 0
+    renderLimit.value = 16
+    if (stripRef.value) stripRef.value.scrollLeft = 0
   }
   w.__ferryQuickSetMeta = (trusted: boolean, hk: string) => {
     accessibilityTrusted.value = !!trusted
     if (hk) hotkeyLabel.value = hk
   }
+  w.__ferryQuickToast = (m: string) => {
+    if (m) showToast(m)
+  }
   postNative({ action: 'getMeta' })
-  tickTimer = window.setInterval(() => { nowTick.value = Date.now() }, 30000)
+  startTick()
 })
 
 onUnmounted(() => {
   window.removeEventListener('keydown', onKeyDown)
   window.removeEventListener('click', closeMenus)
   if (tickTimer) clearInterval(tickTimer)
+  if (sseRefreshTimer) clearTimeout(sseRefreshTimer)
+  if (sseReconnectTimer) clearTimeout(sseReconnectTimer)
+  if (sse) try { sse.close() } catch {}
 })
 </script>
 
@@ -1064,7 +1285,7 @@ onUnmounted(() => {
     </header>
 
     <!-- Main Horizontal Card Stream -->
-    <main ref="stripRef" class="qp-strip" @wheel="onStripWheel">
+    <main ref="stripRef" class="qp-strip" @wheel="onStripWheel" @scroll.passive="onStripScroll">
       <div v-if="visibleItems.length === 0" class="qp-empty">
         <template v-if="hasActiveFilter">
           <Filter :size="20" class="qp-empty-ico" />
@@ -1082,7 +1303,7 @@ onUnmounted(() => {
       </div>
 
       <article
-        v-for="(item, idx) in visibleItems"
+        v-for="(item, idx) in renderedItems"
         :key="item.id"
         :data-card-idx="idx"
         class="qp-card"
@@ -1099,7 +1320,8 @@ onUnmounted(() => {
           <div class="qp-card-head-left">
             <template v-if="itemPinboard(item)">
               <span class="qp-card-title">
-                <template v-for="(p, pi) in highlightParts(item.title || kindLabel(item.kind))" :key="pi">
+                <template v-if="searchTokens.length === 0">{{ item.title || kindLabel(item.kind) }}</template>
+                <template v-else v-for="(p, pi) in highlightParts(item.title || kindLabel(item.kind))" :key="pi">
                   <mark v-if="p.hit" class="qp-hl-head">{{ p.text }}</mark>
                   <template v-else>{{ p.text }}</template>
                 </template>
@@ -1136,7 +1358,7 @@ onUnmounted(() => {
         <div class="qp-card-body" :class="{ 'is-img': item.kind === 'image' }">
           <!-- Image Card with Checkerboard, Resolution Pill & OCR Hit Bar -->
           <template v-if="item.kind === 'image' && item.image_id">
-            <img :src="imageSrc(item.image_id)" alt="剪贴板图片" class="qp-img-preview" loading="lazy" />
+            <img :src="thumbSrc(item.image_id)" alt="剪贴板图片" class="qp-img-preview" loading="lazy" decoding="async" />
             <span v-if="item.width && item.height" class="qp-res-pill mono">
               {{ item.width }} × {{ item.height }}
             </span>
@@ -1156,14 +1378,16 @@ onUnmounted(() => {
             <div class="qp-link-host">
               <Link2 :size="13" />
               <span>
-                <template v-for="(p, pi) in highlightParts(extractDomain(item.text) || '链接')" :key="pi">
+                <template v-if="searchTokens.length === 0">{{ extractDomain(item.text) || '链接' }}</template>
+                <template v-else v-for="(p, pi) in highlightParts(extractDomain(item.text) || '链接')" :key="pi">
                   <mark v-if="p.hit" class="qp-hl">{{ p.text }}</mark>
                   <template v-else>{{ p.text }}</template>
                 </template>
               </span>
             </div>
             <div class="qp-link-url mono">
-              <template v-for="(p, pi) in highlightParts(item.text)" :key="pi">
+              <template v-if="searchTokens.length === 0">{{ item.text }}</template>
+              <template v-else v-for="(p, pi) in highlightParts(item.text)" :key="pi">
                 <mark v-if="p.hit" class="qp-hl">{{ p.text }}</mark>
                 <template v-else>{{ p.text }}</template>
               </template>
@@ -1188,7 +1412,8 @@ onUnmounted(() => {
           <!-- Text Card -->
           <template v-else>
             <div class="qp-text-content">
-              <template v-for="(p, pi) in highlightParts(item.text)" :key="pi">
+              <template v-if="searchTokens.length === 0">{{ item.text }}</template>
+              <template v-else v-for="(p, pi) in highlightParts(item.text)" :key="pi">
                 <mark v-if="p.hit" class="qp-hl">{{ p.text }}</mark>
                 <template v-else>{{ p.text }}</template>
               </template>
@@ -1341,23 +1566,27 @@ html.quick-panel-mode #app {
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: transparent !important;
+  background: #f4f6fa !important;
   font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", sans-serif;
   user-select: none;
   -webkit-font-smoothing: antialiased;
+}
+@media (prefers-color-scheme: dark) {
+  html.quick-panel-mode, body.quick-panel-mode, html.quick-panel-mode #app { background: #181a20 !important; }
 }
 </style>
 
 <style scoped>
 .qp-shell {
-  --qp-bg: rgba(244, 246, 250, 0.88);
+  --qp-bg: #f4f6fa;
+  --qp-native-tint: rgba(246, 248, 252, 0.34);
   --qp-card: #ffffff;
-  --qp-popover: rgba(255, 255, 255, 0.94);
-  --qp-border: rgba(15, 23, 42, 0.11);
+  --qp-popover: #ffffff;
+  --qp-border: rgba(15, 23, 42, 0.12);
   --qp-text: #0f172a;
   --qp-muted: #64748b;
-  --qp-pill-bg: rgba(15, 23, 42, 0.06);
-  --qp-pill-active: rgba(15, 23, 42, 0.12);
+  --qp-pill-bg: rgba(15, 23, 42, 0.07);
+  --qp-pill-active: rgba(15, 23, 42, 0.14);
   --qp-checker-a: #f1f5f9;
   --qp-checker-b: #e2e8f0;
 
@@ -1366,8 +1595,6 @@ html.quick-panel-mode #app {
   display: flex;
   flex-direction: column;
   background: var(--qp-bg);
-  backdrop-filter: blur(28px) saturate(165%);
-  -webkit-backdrop-filter: blur(28px) saturate(165%);
   border-top: 1px solid var(--qp-border);
   color: var(--qp-text);
   outline: none;
@@ -1375,16 +1602,23 @@ html.quick-panel-mode #app {
   box-sizing: border-box;
 }
 
+/* Native macOS NSPanel provides hardware NSVisualEffectView vibrancy behind WKWebView:
+   NO CSS backdrop-filter needed (zero GPU blur lag & zero opaque/translucent scroll flicker!) */
+.qp-shell.native-glass {
+  background: var(--qp-native-tint);
+}
+
 @media (prefers-color-scheme: dark) {
   .qp-shell {
-    --qp-bg: rgba(24, 26, 32, 0.88);
+    --qp-bg: #181a20;
+    --qp-native-tint: rgba(24, 26, 32, 0.32);
     --qp-card: #22252e;
-    --qp-popover: rgba(34, 37, 46, 0.95);
-    --qp-border: rgba(255, 255, 255, 0.11);
+    --qp-popover: #262a34;
+    --qp-border: rgba(255, 255, 255, 0.12);
     --qp-text: #f1f5f9;
     --qp-muted: #94a3b8;
-    --qp-pill-bg: rgba(255, 255, 255, 0.08);
-    --qp-pill-active: rgba(255, 255, 255, 0.17);
+    --qp-pill-bg: rgba(255, 255, 255, 0.09);
+    --qp-pill-active: rgba(255, 255, 255, 0.18);
     --qp-checker-a: #1e222b;
     --qp-checker-b: #282d39;
   }
@@ -1551,8 +1785,6 @@ html.quick-panel-mode #app {
   padding: 11px 12px;
   border-radius: 12px;
   background: var(--qp-popover);
-  backdrop-filter: blur(24px) saturate(180%);
-  -webkit-backdrop-filter: blur(24px) saturate(180%);
   border: 1px solid var(--qp-border);
   box-shadow: 0 12px 34px rgba(0, 0, 0, 0.22);
   display: flex;
@@ -1726,7 +1958,6 @@ html.quick-panel-mode #app {
   padding: 14px 16px 16px;
   overflow-x: auto;
   overflow-y: hidden;
-  scroll-behavior: smooth;
 }
 .qp-strip::-webkit-scrollbar { height: 6px; }
 .qp-strip::-webkit-scrollbar-thumb {
@@ -1762,20 +1993,19 @@ html.quick-panel-mode #app {
   border-radius: 13px;
   background: var(--qp-card);
   border: 1px solid var(--qp-border);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.07);
   display: flex;
   flex-direction: column;
   overflow: hidden;
   cursor: pointer;
-  transition: transform 0.12s, box-shadow 0.12s, border-color 0.12s;
+  contain: layout style paint;
 }
 .qp-card:hover {
-  transform: translateY(-2px);
-  box-shadow: 0 8px 22px rgba(0, 0, 0, 0.13);
+  border-color: rgba(10, 132, 255, 0.55);
 }
 .qp-card.selected {
   border: 2.5px solid #0A84FF;
-  box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.25), 0 8px 24px rgba(10, 132, 255, 0.18);
+  box-shadow: 0 0 0 2px rgba(10, 132, 255, 0.22);
 }
 
 .qp-card-head {
@@ -1881,7 +2111,6 @@ html.quick-panel-mode #app {
   background: rgba(15, 23, 42, 0.72);
   color: #fff;
   font-size: 10.5px;
-  backdrop-filter: blur(6px);
 }
 .qp-ocr-hit {
   position: absolute;
@@ -1897,7 +2126,6 @@ html.quick-panel-mode #app {
   display: flex;
   align-items: flex-start;
   gap: 5px;
-  backdrop-filter: blur(8px);
 }
 .qp-ocr-ico { flex-shrink: 0; margin-top: 2px; color: #38bdf8; }
 .qp-ocr-text {

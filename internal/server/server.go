@@ -122,6 +122,8 @@ func New(store *config.Store, engine *core.Engine, profiles *profile.Manager, mi
 	mux.HandleFunc("/api/connect/messages", s.handleConnectMessages)
 	mux.HandleFunc("/api/connect/quick/state", s.handleQuickState)
 	mux.HandleFunc("/api/connect/quick/ingest", s.handleQuickIngest)
+	mux.HandleFunc("/api/connect/quick/ignore-hash", s.handleQuickIgnoreHash)
+	mux.HandleFunc("/api/connect/quick/heartbeat", s.handleQuickHeartbeat)
 	mux.HandleFunc("/api/connect/quick/history", s.handleQuickHistoryClear)
 	mux.HandleFunc("/api/connect/quick/items/", s.handleQuickItems)
 	mux.HandleFunc("/api/connect/quick/boards", s.handleQuickBoards)

@@ -176,7 +176,8 @@ type Manager struct {
 	messages       []ChatMessage
 	pinboards      []Pinboard
 	quickHistory   []QuickClipItem
-	quickPinned    []QuickClipItem
+	quickPinned          []QuickClipItem
+	desktopObserverUntil time.Time
 	pending        []PendingTransfer
 	offers         map[string]*TransferOffer
 	ignoredPeers   map[string]int64
@@ -469,13 +470,21 @@ func (m *Manager) clipboardWatchLoop(ctx context.Context) {
 		m.mu.Unlock()
 	}
 
-	ticker := time.NewTicker(1200 * time.Millisecond)
+	ticker := time.NewTicker(2500 * time.Millisecond)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
+			// Zero-fork fast path: when Ferry.app native NSPasteboard observer is active,
+			// NEVER spawn launchctl/sudo/pbpaste subprocesses in the root daemon!
+			m.mu.RLock()
+			nativeAlive := time.Now().Before(m.desktopObserverUntil)
+			m.mu.RUnlock()
+			if nativeAlive {
+				continue
+			}
 			cur, err := readSystemClipboard(m.owner)
 			if err != nil {
 				continue

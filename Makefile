@@ -5,6 +5,7 @@ WAILS ?= $(shell which wails 2>/dev/null || echo /usr/local/var/www/bingniao/go/
 TAGS := with_gvisor
 LDFLAGS := -s -w -X main.version=$(VERSION)
 DIST := dist
+FERRY_CODESIGN_ID ?= -
 
 .PHONY: frontend build build-desktop install-local test clean
 
@@ -18,7 +19,7 @@ build: frontend
 	CGO_ENABLED=0 $(GO) build -trimpath -tags "$(TAGS)" -ldflags "$(LDFLAGS)" -o $(DIST)/$(APP) ./cmd/ferry
 
 build-desktop: frontend
-	cd apps/desktop && mkdir -p build/bin/Ferry.app/Contents/MacOS build/bin/Ferry.app/Contents/Resources && cp -f build/darwin/iconfile.icns build/bin/Ferry.app/Contents/Resources/iconfile.icns && CGO_ENABLED=1 CGO_LDFLAGS="-framework UniformTypeIdentifiers" $(GO) build -tags "desktop,production" -ldflags "-s -w" -o build/bin/Ferry.app/Contents/MacOS/Ferry . && codesign --force --deep --sign - build/bin/Ferry.app
+	cd apps/desktop && mkdir -p build/bin/Ferry.app/Contents/MacOS build/bin/Ferry.app/Contents/Resources && cp -f build/darwin/iconfile.icns build/bin/Ferry.app/Contents/Resources/iconfile.icns && CGO_ENABLED=1 CGO_LDFLAGS="-framework UniformTypeIdentifiers" $(GO) build -tags "desktop,production" -ldflags "-s -w" -o build/bin/Ferry.app/Contents/MacOS/Ferry . && codesign --force --deep --sign "$(FERRY_CODESIGN_ID)" build/bin/Ferry.app
 
 install-local: build build-desktop
 	@mkdir -p "$$HOME/.local/ferry/bin"

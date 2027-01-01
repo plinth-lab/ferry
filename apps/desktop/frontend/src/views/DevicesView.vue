@@ -89,11 +89,15 @@ interface MessageFileBatch {
 interface ChatMessage {
   id: string
   group_id: string
-  kind: 'clipboard' | 'text' | 'file'
+  kind: 'clipboard' | 'text' | 'file' | 'image'
   sender_id: string
   sender_name: string
   created_at: number
   text?: string
+  image_id?: string
+  width?: number
+  height?: number
+  ocr_text?: string
   file_batch?: MessageFileBatch
 }
 
@@ -722,13 +726,53 @@ async function clearGroupMessages() {
   }
 }
 
+function quickImageURL(imageId?: string): string {
+  if (!imageId) return ''
+  return apiURL(`/api/connect/quick/images/${encodeURIComponent(imageId)}`)
+}
+
+function quickImageThumbURL(imageId?: string): string {
+  if (!imageId) return ''
+  return apiURL(`/api/connect/quick/images/${encodeURIComponent(imageId)}?thumb=1`)
+}
+
+function openChatImagePreview(m: ChatMessage) {
+  if (!m.image_id) return
+  previewImgUrl.value = quickImageURL(m.image_id)
+  previewImgName.value = m.width && m.height ? `剪贴板图片 (${m.width}×${m.height})` : '剪贴板图片'
+}
+
+async function copyChatImage(m: ChatMessage) {
+  if (!m.image_id) return
+  const w = window as any
+  if (w.go?.main?.App?.CopyQuickImage) {
+    try {
+      await w.go.main.App.CopyQuickImage(m.image_id)
+      msg.success('已复制图片到本机剪切板')
+      return
+    } catch {}
+  }
+  try {
+    const resp = await fetch(quickImageURL(m.image_id))
+    const blob = await resp.blob()
+    const ClipboardItemCtor = (window as any).ClipboardItem
+    if (ClipboardItemCtor && navigator.clipboard?.write) {
+      await navigator.clipboard.write([new ClipboardItemCtor({ [blob.type || 'image/png']: blob })])
+      msg.success('已复制图片到本机剪切板')
+      return
+    }
+  } catch {}
+  msg.error('浏览器环境暂不支持直接写入图片，请点击预览右键复制')
+}
+
 async function copyBubbleText(text: string) {
   if (!text) return
   try {
-    await api('/api/connect/clipboard', {
+    await api('/api/connect/quick/ignore-hash', {
       method: 'POST',
-      body: JSON.stringify({ group_id: activeGroupId.value, content: text, write_host_os: true }),
-    })
+      body: JSON.stringify({ text }),
+    }).catch(() => {})
+    await navigator.clipboard.writeText(text)
     msg.success('已复制到本机剪切板')
   } catch {
     await copyText(text, '文本')
@@ -1215,6 +1259,9 @@ onUnmounted(() => {
                 <div class="row-gap">
                   <span class="chat-sender">{{ m.sender_name || '设备' }}</span>
                   <NTag v-if="m.kind === 'clipboard'" size="tiny" :bordered="false" type="info">剪切板</NTag>
+                  <NTag v-else-if="m.kind === 'image'" size="tiny" :bordered="false" type="warning">
+                    图片{{ m.width && m.height ? ` ${m.width}×${m.height}` : '' }}
+                  </NTag>
                   <NTag v-else-if="m.kind === 'file'" size="tiny" :bordered="false" type="success">
                     {{ m.file_batch?.encrypted ? '加密文件' : '临时文件' }}
                   </NTag>
@@ -1236,6 +1283,26 @@ onUnmounted(() => {
                   <div class="row-gap" v-if="fr.file_id && fr.exists_on_disk">
                     <NButton size="tiny" quaternary title="在访达中显示" @click="revealFileById(fr.file_id)">
                       <template #icon><FolderOpen :size="12" /></template>
+                    </NButton>
+                  </div>
+                </div>
+              </div>
+
+              <!-- Image Bubble -->
+              <div v-else-if="m.kind === 'image' && m.image_id" class="chat-image-card">
+                <div class="chat-image-wrap" title="点击查看大图" @click="openChatImagePreview(m)">
+                  <img :src="quickImageThumbURL(m.image_id)" alt="图片消息" class="chat-image-thumb" loading="lazy" decoding="async" />
+                </div>
+                <div class="chat-image-bar">
+                  <span v-if="m.ocr_text" class="chat-ocr-snippet" :title="m.ocr_text">OCR: {{ m.ocr_text.replace(/\s+/g, ' ').slice(0, 60) }}</span>
+                  <span v-else class="muted">点击图片可放大预览</span>
+                  <div class="row-gap">
+                    <NButton v-if="m.ocr_text" size="tiny" quaternary @click="copyBubbleText(m.ocr_text || '')">
+                      复制文字
+                    </NButton>
+                    <NButton size="tiny" secondary type="primary" @click="copyChatImage(m)">
+                      <template #icon><Copy :size="11" /></template>
+                      复制图片
                     </NButton>
                   </div>
                 </div>
@@ -1666,6 +1733,18 @@ onUnmounted(() => {
   cursor: pointer; font-size: 12.5px; line-height: 1.45; white-space: pre-wrap; word-break: break-word;
 }
 .chat-text { flex: 1; min-width: 0; }
+.chat-image-card { display: flex; flex-direction: column; gap: 6px; }
+.chat-image-wrap {
+  border-radius: 8px; overflow: hidden; cursor: zoom-in; max-height: 220px;
+  display: flex; align-items: center; justify-content: flex-start;
+  background: var(--native-surface); border: 1px solid var(--native-border); padding: 4px;
+}
+.chat-image-thumb { max-width: 100%; max-height: 210px; object-fit: contain; border-radius: 5px; display: block; }
+.chat-image-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 11.5px; }
+.chat-ocr-snippet {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  color: var(--native-text-2); font-size: 11px;
+}
 .chat-file-card { display: flex; flex-direction: column; gap: 6px; }
 .chat-file-row {
   display: flex; align-items: center; gap: 8px; padding: 7px 9px; border-radius: 8px;
