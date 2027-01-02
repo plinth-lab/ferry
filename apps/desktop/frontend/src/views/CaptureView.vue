@@ -616,24 +616,32 @@ function statusClass(f: FlowSummary): string {
   return 's-ok'
 }
 
-async function loadAll() {
-  try {
-    const [st, fl, rl, bp] = await Promise.all([
-      api<any>('/api/status'),
-      api<{ flows: FlowSummary[] }>('/api/mitm/flows'),
-      api<{ rules: MitmRule[] }>('/api/mitm/rules'),
-      api<{ breakpoints: PendingBreakpoint[] }>('/api/mitm/breakpoints'),
-    ])
-    mitmStatus.value = st.mitm
-    flows.value = fl.flows || []
-    rules.value = rl.rules || []
-    breakpoints.value = bp.breakpoints || []
-    if (inDesktop) {
-      caTrusted.value = await checkCATrusted()
+let loadAllInFlight: Promise<void> | null = null
+
+function loadAll(): Promise<void> {
+  if (loadAllInFlight) return loadAllInFlight
+  loadAllInFlight = (async () => {
+    try {
+      const [st, fl, rl, bp] = await Promise.all([
+        api<any>('/api/status'),
+        api<{ flows: FlowSummary[] }>('/api/mitm/flows'),
+        api<{ rules: MitmRule[] }>('/api/mitm/rules'),
+        api<{ breakpoints: PendingBreakpoint[] }>('/api/mitm/breakpoints'),
+      ])
+      mitmStatus.value = st.mitm
+      flows.value = fl.flows || []
+      rules.value = rl.rules || []
+      breakpoints.value = bp.breakpoints || []
+      if (inDesktop) {
+        caTrusted.value = await checkCATrusted()
+      }
+    } catch (e: any) {
+      msg.error('加载抓包状态失败: ' + e.message)
+    } finally {
+      loadAllInFlight = null
     }
-  } catch (e: any) {
-    msg.error('加载抓包状态失败: ' + e.message)
-  }
+  })()
+  return loadAllInFlight
 }
 
 async function patchMitm(patch: Record<string, any>, tip?: string) {
@@ -1011,6 +1019,7 @@ function connectSSE() {
 }
 
 let capActive = false
+let skipInitialActivate = false
 function onCapSuspend() { closeSSE() }
 function onCapResume() {
   if (!capActive) return
@@ -1020,6 +1029,7 @@ function onCapResume() {
 
 onMounted(() => {
   capActive = true
+  skipInitialActivate = true
   loadAll()
   connectSSE()
   window.addEventListener('ferry:suspend', onCapSuspend)
@@ -1027,6 +1037,10 @@ onMounted(() => {
 })
 
 onActivated(() => {
+  if (skipInitialActivate) {
+    skipInitialActivate = false
+    return
+  }
   capActive = true
   loadAll()
   connectSSE()
@@ -1034,6 +1048,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   capActive = false
+  skipInitialActivate = false
   closeSSE()
 })
 

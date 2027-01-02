@@ -12,6 +12,8 @@ const filter = ref('')
 const paused = ref(false)
 const selectedId = ref<string | null>(null)
 let timer: number | undefined
+let skipInitialActivate = false
+let loadConnsInFlight: Promise<void> | null = null
 
 const filtered = computed(() => {
   const kw = filter.value.trim().toLowerCase()

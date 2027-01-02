@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, KeepAlive, markRaw, onMounted, onUnmounted, ref } from 'vue'
+import { computed, defineAsyncComponent, KeepAlive, markRaw, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
   darkTheme,
   NButton,
@@ -35,13 +35,14 @@ import ProxiesView from './views/ProxiesView.vue'
 import RoutingView from './views/RoutingView.vue'
 import ProfilesView from './views/ProfilesView.vue'
 import ConnectionsView from './views/ConnectionsView.vue'
-import CaptureView from './views/CaptureView.vue'
-import DevToolsView from './views/DevToolsView.vue'
-import TunnelView from './views/TunnelView.vue'
 import DevicesView from './views/DevicesView.vue'
-import CloudSyncView from './views/CloudSyncView.vue'
-import McpView from './views/McpView.vue'
 import SettingsView from './views/SettingsView.vue'
+
+const CaptureView = defineAsyncComponent(() => import('./views/CaptureView.vue'))
+const DevToolsView = defineAsyncComponent(() => import('./views/DevToolsView.vue'))
+const TunnelView = defineAsyncComponent(() => import('./views/TunnelView.vue'))
+const CloudSyncView = defineAsyncComponent(() => import('./views/CloudSyncView.vue'))
+const McpView = defineAsyncComponent(() => import('./views/McpView.vue'))
 
 type ViewKey = 'proxies' | 'routing' | 'profiles' | 'connections' | 'devices' | 'cloudsync' | 'capture' | 'devtools' | 'tunnel' | 'mcp' | 'settings'
 
@@ -62,8 +63,22 @@ const themeOverrides = computed<GlobalThemeOverrides>(() => {
   }
 })
 
+const DEV_EXPANDED_STORAGE_KEY = 'ferry.sidebar.devExpanded'
+function loadDevExpanded(): boolean {
+  try {
+    return localStorage.getItem(DEV_EXPANDED_STORAGE_KEY) === '1'
+  } catch {
+    return false
+  }
+}
+
 const activeView = ref<ViewKey>('proxies')
-const devExpanded = ref(false)
+const devExpanded = ref(loadDevExpanded())
+watch(devExpanded, (val) => {
+  try {
+    localStorage.setItem(DEV_EXPANDED_STORAGE_KEY, val ? '1' : '0')
+  } catch {}
+})
 const status = sharedStatus
 const online = sharedOnline
 const upSpeedText = ref('0 B/s')
@@ -326,8 +341,28 @@ async function copyShellProxy() {
   } catch {}
 }
 
+let themeSwitchRaf1: number | null = null
+let themeSwitchRaf2: number | null = null
+function clearThemeSwitchClass() {
+  if (themeSwitchRaf1 !== null) { cancelAnimationFrame(themeSwitchRaf1); themeSwitchRaf1 = null }
+  if (themeSwitchRaf2 !== null) { cancelAnimationFrame(themeSwitchRaf2); themeSwitchRaf2 = null }
+  document.documentElement.classList.remove('theme-switching')
+}
+
 function cycleTheme() {
+  const root = document.documentElement
+  if (themeSwitchRaf1 !== null) { cancelAnimationFrame(themeSwitchRaf1); themeSwitchRaf1 = null }
+  if (themeSwitchRaf2 !== null) { cancelAnimationFrame(themeSwitchRaf2); themeSwitchRaf2 = null }
+  root.classList.add('theme-switching')
   themeMode.value = themeMode.value === 'system' ? 'dark' : themeMode.value === 'dark' ? 'light' : 'system'
+  themeSwitchRaf1 = requestAnimationFrame(() => {
+    themeSwitchRaf1 = null
+    void root.offsetWidth
+    themeSwitchRaf2 = requestAnimationFrame(() => {
+      themeSwitchRaf2 = null
+      root.classList.remove('theme-switching')
+    })
+  })
 }
 
 function openWS(path: string, onMsg: (d: any) => void) {
@@ -473,6 +508,7 @@ onMounted(async () => {
 })
 
 onUnmounted(() => {
+  clearThemeSwitchClass()
   stopLiveStreams()
   cleanups.forEach(fn => fn())
 })
@@ -778,6 +814,14 @@ onUnmounted(() => {
   --native-muted: #9898a2;
   --native-accent: #0a84ff;
   --native-accent-soft: rgba(10, 132, 255, 0.18);
+}
+
+html.theme-switching,
+html.theme-switching *,
+html.theme-switching *::before,
+html.theme-switching *::after {
+  transition: none !important;
+  animation: none !important;
 }
 
 html, body, #app {

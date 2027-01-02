@@ -164,16 +164,25 @@ function applyHostsPayload(data: HostsPayload) {
   if (data.system_hosts) systemHosts.value = data.system_hosts
 }
 
-async function loadHosts() {
+let loadHostsInFlight: Promise<void> | null = null
+let hostsLoaded = false
+
+function loadHosts(): Promise<void> {
+  if (loadHostsInFlight) return loadHostsInFlight
   hostsLoading.value = true
-  try {
-    const data = await api<HostsPayload>('/api/devtools/hosts')
-    applyHostsPayload(data)
-  } catch (e: any) {
-    msg.error(e.message)
-  } finally {
-    hostsLoading.value = false
-  }
+  loadHostsInFlight = (async () => {
+    try {
+      const data = await api<HostsPayload>('/api/devtools/hosts')
+      applyHostsPayload(data)
+      hostsLoaded = true
+    } catch (e: any) {
+      msg.error(e.message)
+    } finally {
+      hostsLoading.value = false
+      loadHostsInFlight = null
+    }
+  })()
+  return loadHostsInFlight
 }
 
 async function toggleGlobalHosts(val: boolean) {
@@ -320,6 +329,8 @@ const sentinelBusy = ref(false)
 const autoRefresh = ref(false)
 let refreshTimer: number | null = null
 let viewActive = true
+let skipInitialActivate = false
+let loadPortsInFlight: Promise<void> | null = null
 
 const killTarget = ref<ListeningPort | null>(null)
 const killForce = ref(false)
@@ -375,15 +386,20 @@ function categoryTagType(cat: string): 'info' | 'success' | 'warning' | 'error' 
   }
 }
 
-async function loadPorts(silent = false) {
+function loadPorts(silent = false): Promise<void> {
+  if (loadPortsInFlight) return loadPortsInFlight
   if (!silent) portsLoading.value = true
-  try {
-    portSnap.value = await api<PortSnapshot>('/api/devtools/ports')
-  } catch (e: any) {
-    if (!silent) msg.error(e.message)
-  } finally {
-    if (!silent) portsLoading.value = false
-  }
+  loadPortsInFlight = (async () => {
+    try {
+      portSnap.value = await api<PortSnapshot>('/api/devtools/ports')
+    } catch (e: any) {
+      if (!silent) msg.error(e.message)
+    } finally {
+      if (!silent) portsLoading.value = false
+      loadPortsInFlight = null
+    }
+  })()
+  return loadPortsInFlight
 }
 
 async function toggleWatchPort(port: number) {
@@ -469,6 +485,8 @@ function switchTab(next: 'hosts' | 'ports') {
   subTab.value = next
   if (next === 'ports' && !portSnap.value) {
     loadPorts()
+  } else if (next === 'hosts' && !hostsLoaded) {
+    loadHosts()
   }
 }
 
@@ -495,11 +513,18 @@ function onToggleAutoRefresh(val: boolean) {
 }
 
 onMounted(() => {
-  loadHosts()
-  loadPorts()
+  viewActive = true
+  skipInitialActivate = true
+  if (subTab.value === 'hosts') loadHosts()
+  else loadPorts()
+  syncRefreshTimer()
 })
 
 onActivated(() => {
+  if (skipInitialActivate) {
+    skipInitialActivate = false
+    return
+  }
   viewActive = true
   syncRefreshTimer()
   if (subTab.value === 'hosts') loadHosts()
@@ -508,11 +533,13 @@ onActivated(() => {
 
 onDeactivated(() => {
   viewActive = false
+  skipInitialActivate = false
   syncRefreshTimer()
 })
 
 onUnmounted(() => {
   viewActive = false
+  skipInitialActivate = false
   syncRefreshTimer()
 })
 </script>
@@ -522,12 +549,12 @@ onUnmounted(() => {
     <!-- Top Segmented Switcher -->
     <div class="dt-head-bar">
       <div class="seg-tabs">
-        <button class="seg-btn" :class="{ active: subTab === 'hosts' }" @click="switchTab('hosts')">
+        <button class="seg-btn" data-testid="devtools-tab-hosts" :class="{ active: subTab === 'hosts' }" @click="switchTab('hosts')">
           <Layers :size="14" />
           <span>Hosts 环境切换</span>
           <span class="seg-count">{{ activeProfileCount }}/{{ profiles.length }}</span>
         </button>
-        <button class="seg-btn" :class="{ active: subTab === 'ports' }" @click="switchTab('ports')">
+        <button class="seg-btn" data-testid="devtools-tab-ports" :class="{ active: subTab === 'ports' }" @click="switchTab('ports')">
           <Radio :size="14" />
           <span>本地端口哨兵</span>
           <span v-if="portSnap" class="seg-count">{{ portSnap.total_count }}</span>
@@ -537,16 +564,16 @@ onUnmounted(() => {
       <div v-if="subTab === 'hosts'" class="row-gap">
         <div class="inline-switch">
           <span class="muted">Hosts 覆写</span>
-          <NSwitch :value="hostsEnabled" :loading="hostsBusy" size="small" @update:value="toggleGlobalHosts" />
+          <NSwitch data-testid="devtools-hosts-toggle" :value="hostsEnabled" :loading="hostsBusy" size="small" @update:value="toggleGlobalHosts" />
         </div>
-        <NButton size="small" secondary @click="showSystemHosts = !showSystemHosts">
+        <NButton data-testid="devtools-hosts-system-btn" size="small" secondary @click="showSystemHosts = !showSystemHosts">
           <template #icon>
             <EyeOff v-if="showSystemHosts" :size="13" />
             <Eye v-else :size="13" />
           </template>
           系统 Hosts
         </NButton>
-        <NButton size="small" type="primary" @click="openCreateProfile()">
+        <NButton data-testid="devtools-hosts-create-btn" size="small" type="primary" @click="openCreateProfile()">
           <template #icon><Plus :size="13" /></template>
           新建环境
         </NButton>
@@ -555,9 +582,9 @@ onUnmounted(() => {
       <div v-else class="row-gap">
         <div class="inline-switch">
           <span class="muted">5s 刷新</span>
-          <NSwitch :value="autoRefresh" size="small" @update:value="onToggleAutoRefresh" />
+          <NSwitch data-testid="devtools-ports-autorefresh-toggle" :value="autoRefresh" size="small" @update:value="onToggleAutoRefresh" />
         </div>
-        <NButton size="small" secondary :loading="portsLoading" @click="loadPorts()">
+        <NButton data-testid="devtools-ports-scan-btn" size="small" secondary :loading="portsLoading" @click="loadPorts()">
           <template #icon><RefreshCw :size="13" /></template>
           立即扫描
         </NButton>
@@ -710,7 +737,7 @@ onUnmounted(() => {
               style="width: 150px"
               @keyup.enter="addSentinelFromInput"
             />
-            <NButton size="tiny" type="primary" :loading="sentinelBusy" @click="addSentinelFromInput">
+            <NButton data-testid="devtools-ports-watch-btn" size="tiny" type="primary" :loading="sentinelBusy" @click="addSentinelFromInput">
               <template #icon><Plus :size="12" /></template>
               关注
             </NButton>
@@ -921,7 +948,7 @@ onUnmounted(() => {
           </div>
           <div class="row-gap">
             <NButton size="small" quaternary :disabled="editorSaving" @click="editorOpen = false">取消</NButton>
-            <NButton size="small" type="primary" :loading="editorSaving" @click="saveProfile">保存并热重载</NButton>
+            <NButton data-testid="devtools-hosts-save-btn" size="small" type="primary" :loading="editorSaving" @click="saveProfile">保存并热重载</NButton>
           </div>
         </div>
 

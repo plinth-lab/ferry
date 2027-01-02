@@ -117,6 +117,8 @@ const deletingRule = ref(false)
 
 let pollTimer: number | null = null
 let viewActive = true
+let skipInitialActivate = false
+let loadStatusInFlight: Promise<void> | null = null
 
 const stateBadge = computed<{ text: string; type: 'success' | 'warning' | 'error' | 'default' | 'info' }>(() => {
   const s = st.value?.state || 'disabled'
@@ -154,19 +156,24 @@ function syncDraftFromStatus(data: TunnelStatus) {
   }
 }
 
-async function loadStatus(silent = false) {
+function loadStatus(silent = false): Promise<void> {
+  if (loadStatusInFlight) return loadStatusInFlight
   if (!silent) loading.value = true
-  try {
-    const data = await api<TunnelStatus>('/api/tunnel/status')
-    st.value = data
-    if (!showConfig.value || !configInitialized.value) {
-      syncDraftFromStatus(data)
+  loadStatusInFlight = (async () => {
+    try {
+      const data = await api<TunnelStatus>('/api/tunnel/status')
+      st.value = data
+      if (!showConfig.value || !configInitialized.value) {
+        syncDraftFromStatus(data)
+      }
+    } catch (e: any) {
+      if (!silent) msg.error(e.message)
+    } finally {
+      if (!silent) loading.value = false
+      loadStatusInFlight = null
     }
-  } catch (e: any) {
-    if (!silent) msg.error(e.message)
-  } finally {
-    if (!silent) loading.value = false
-  }
+  })()
+  return loadStatusInFlight
 }
 
 async function toggleEnabled(val: boolean) {
@@ -395,11 +402,17 @@ function stopPolling() {
 }
 
 onMounted(() => {
+  viewActive = true
+  skipInitialActivate = true
   loadStatus()
   startPolling()
 })
 
 onActivated(() => {
+  if (skipInitialActivate) {
+    skipInitialActivate = false
+    return
+  }
   viewActive = true
   loadStatus(true)
   startPolling()
@@ -407,11 +420,13 @@ onActivated(() => {
 
 onDeactivated(() => {
   viewActive = false
+  skipInitialActivate = false
   stopPolling()
 })
 
 onUnmounted(() => {
   viewActive = false
+  skipInitialActivate = false
   stopPolling()
 })
 </script>
